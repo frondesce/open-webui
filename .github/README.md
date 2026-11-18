@@ -6,6 +6,14 @@ This page describes the changes maintained in this fork. For the full Open WebUI
 
 ## Improvements in this fork
 
+### Per-user billing
+
+- **Use personal API keys with shared model presets.** Users can keep using administrator-managed models while requests to the configured gateway, including title generation, are billed to their own account.
+- **Allow shared billing by group.** Administrators can let selected groups use the administrator API key when a member has no personal key.
+- **Add personal models on demand.** Leave the model ID list empty to use the personal connection for billing only. Add model IDs manually to show them in the picker. A personal model with the same ID takes precedence in chat.
+
+Configure the gateway as an administrator connection, set `PERSONAL_BILLING_BASE_URL` to its API base URL (for example, `https://gateway.example/v1`), and enable **Direct Connections**. Users can then add the same URL and their own API key under **Settings → Connections**.
+
 ### Tool calling and reasoning
 
 - **Combine built-in and provider-native tools.** Tools supplied through model parameters are added alongside built-in tools, with identical definitions deduplicated.
