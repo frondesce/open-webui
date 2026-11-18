@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+from inspect import isawaitable
 from typing import Awaitable, Optional, Union
 from urllib.parse import quote
 
@@ -54,6 +55,7 @@ from open_webui.utils.access_control.files import get_owner_accessible_folder_fi
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.headers import get_json_bearer_headers, include_user_info_headers
 from open_webui.utils.misc import get_content_from_message, get_message_list, strict_match_mime_type
+from open_webui.utils.personal_billing import resolve_billing_key
 
 log = logging.getLogger(__name__)
 
@@ -1227,6 +1229,7 @@ async def generate_embeddings(
             return None
         return embeddings[0] if isinstance(text, str) else embeddings
     elif engine == 'openai':
+        key = await resolve_billing_key(url, key, user)
         embeddings = await agenerate_openai_batch_embeddings(
             model, text if isinstance(text, list) else [text], url, key, prefix, user
         )
@@ -1261,7 +1264,7 @@ def get_reranking_function(reranking_engine, reranking_model, reranking_function
     if reranking_function is None:
         return None
     if reranking_engine == 'external':
-        return lambda query, documents, user=None: reranking_function.predict(
+        return lambda query, documents, user=None: reranking_function.apredict(
             [(query, doc.page_content) for doc in documents], user=user
         )
     else:
@@ -1859,6 +1862,8 @@ class RerankCompressor(BaseDocumentCompressor):
         scores = None
         if reranking:
             scores = await asyncio.to_thread(self.reranking_function, query, documents)
+            if isawaitable(scores):
+                scores = await scores
         else:
             query_embedding = await self.embedding_function(query, await Config.get('rag.embedding_query_prefix'))
             doc_texts = [doc.page_content for doc in documents]

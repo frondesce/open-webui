@@ -59,6 +59,7 @@ from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import strict_match_mime_type
+from open_webui.utils.personal_billing import resolve_billing_key
 from open_webui.utils.session_pool import get_session
 from pydantic import BaseModel, Field
 
@@ -442,6 +443,7 @@ async def _tts_openai(request, payload, file_path, file_body_path, user):
     payload = {**payload, **(await Config.get('audio.tts.openai.params') or {})}
     api_key = await Config.get('audio.tts.openai.api_key')
     api_base_url = await Config.get('audio.tts.openai.api_base_url')
+    api_key = await resolve_billing_key(api_base_url, api_key, user)
 
     headers = {
         'Content-Type': 'application/json',
@@ -484,6 +486,7 @@ async def _tts_openai(request, payload, file_path, file_body_path, user):
 async def _tts_openai_realtime(request, payload, file_path, file_body_path, user):
     """Generate speech via the OpenAI Realtime API."""
     api_key = await Config.get('audio.tts.openai.api_key')
+    api_key = await resolve_billing_key(payload['api_base_url'], api_key, user)
     if not isinstance(api_key, str) or not api_key.strip():
         raise HTTPException(400, 'Configure an OpenAI Realtime API key.')
     url = urlsplit(payload['api_base_url'])
@@ -713,6 +716,7 @@ async def _tts_mistral(request, payload, file_path, file_body_path, user):
     """Generate speech via the Mistral TTS API."""
     api_key = await Config.get('audio.tts.mistral.api_key')
     api_base_url = await Config.get('audio.tts.mistral.api_base_url') or 'https://api.mistral.ai/v1'
+    api_key = await resolve_billing_key(api_base_url, api_key, user)
 
     if not api_key:
         raise HTTPException(status_code=400, detail='Mistral API key is required for Mistral TTS')
@@ -896,11 +900,12 @@ async def _transcribe_whisper(request, file_path, languages, file_dir, id):
 
 async def _transcribe_openai(request, file_path, filename, languages, file_dir, id, user=None):
     """Transcribe audio via an OpenAI-compatible STT endpoint."""
+    api_key = await Config.get('audio.stt.openai.api_key')
+    api_base_url = await Config.get('audio.stt.openai.api_base_url')
+    api_key = await resolve_billing_key(api_base_url, api_key, user)
     r = None
     try:
         session = await get_session()
-        api_key = await Config.get('audio.stt.openai.api_key')
-        api_base_url = await Config.get('audio.stt.openai.api_base_url')
         request_format = (await Config.get('audio.stt.openai.api_request_format') or 'multipart').lower()
 
         headers = {'Authorization': f'Bearer {api_key}'}
@@ -1186,10 +1191,10 @@ async def transcription_handler(request, file_path, metadata, user=None):
         return await _transcribe_azure(request, file_path, filename, file_dir, id)
 
     elif await Config.get('audio.stt.engine') == 'mistral':
-        return await _transcribe_mistral(request, file_path, filename, metadata, file_dir, id)
+        return await _transcribe_mistral(request, file_path, filename, metadata, file_dir, id, user)
 
 
-async def _transcribe_mistral(request, file_path, filename, metadata, file_dir, id):
+async def _transcribe_mistral(request, file_path, filename, metadata, file_dir, id, user):
     """Transcribe audio via the Mistral STT API."""
     if not os.path.isfile(file_path):
         raise HTTPException(status_code=400, detail='Audio file not found')
@@ -1200,6 +1205,7 @@ async def _transcribe_mistral(request, file_path, filename, metadata, file_dir, 
 
     api_key = await Config.get('audio.stt.mistral.api_key')
     api_base_url = await Config.get('audio.stt.mistral.api_base_url') or 'https://api.mistral.ai/v1'
+    api_key = await resolve_billing_key(api_base_url, api_key, user)
     use_chat_completions = await Config.get('audio.stt.mistral.use_chat_completions')
 
     if not api_key:

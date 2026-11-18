@@ -14,27 +14,23 @@ log = logging.getLogger(__name__)
 
 # Let the right tool be given for the work at hand,
 # not the one that flatters, but the one that serves.
-def get_task_model_id(default_model_id: str, task_model: str, task_model_external: str, models) -> str:
+def select_task_model(
+    default_model_id: str, task_model: str | None, task_model_external: str | None, models, managed_models
+):
+    """Return the model ID and the pool to use for its parameters and completion."""
     if default_model_id.startswith('agent:'):
         # Agent sessions cannot serve ordinary completion requests for background tasks.
-        return next(
-            (
-                model
-                for model in (task_model_external, task_model)
-                if model and model in models and not model.startswith('agent:')
-            ),
-            default_model_id,
-        )
-    task_model_id = default_model_id
-    # Use an available task model override for the local or external connection.
-    if models.get(task_model_id, {}).get('connection_type') == 'local':
-        if task_model and task_model in models:
-            task_model_id = task_model
+        for model_id in (task_model_external, task_model):
+            if model_id and not model_id.startswith('agent:') and model_id in managed_models:
+                return model_id, managed_models
     else:
-        if task_model_external and task_model_external in models:
-            task_model_id = task_model_external
+        model_id = (
+            task_model if models.get(default_model_id, {}).get('connection_type') == 'local' else task_model_external
+        )
+        if model_id and model_id in managed_models:
+            return model_id, managed_models
 
-    return task_model_id
+    return default_model_id, models
 
 
 def prompt_variables_template(template: str, variables: dict[str, str]) -> str:

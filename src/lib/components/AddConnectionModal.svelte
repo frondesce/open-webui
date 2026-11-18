@@ -749,6 +749,10 @@
 													url: url
 												}
 											)}
+										{:else if direct}
+											{$i18n.t(
+												'Leave empty to use administrator models. Add model IDs to use personal models.'
+											)}
 										{:else if azure}
 											{$i18n.t('Deployment names are required for Azure OpenAI')}
 											<!-- {$i18n.t('Leave empty to include all models from "{{url}}" endpoint', {

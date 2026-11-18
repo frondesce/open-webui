@@ -19,6 +19,7 @@
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import Select from '$lib/components/common/Select.svelte';
+	import Switch from '$lib/components/common/Switch.svelte';
 	import ChevronDown from '$lib/components/icons/ChevronDown.svelte';
 	import Check from '$lib/components/icons/Check.svelte';
 
@@ -349,6 +350,26 @@
 												'Parent permissions are inherited. Disabling a local permission does not revoke inherited access.'
 											)}
 										</p>
+									{/if}
+									{#if custom}
+										<div class="mb-3 border-b border-gray-100/30 pb-3 dark:border-gray-850/30">
+											<div class="my-1 flex w-full items-center justify-between">
+												<span id="group-use-admin-api-key" class="text-xs font-normal">
+													{$i18n.t('Allow use of the administrator API key')}
+												</span>
+												<Switch
+													ariaLabelledbyId="group-use-admin-api-key"
+													bind:state={permissions.features.use_admin_api_key}
+													inherited={!!inheritedPermissions?.features?.use_admin_api_key &&
+														!permissions.features.use_admin_api_key}
+												/>
+											</div>
+											<p class="text-xs text-gray-500">
+												{$i18n.t(
+													'Use the administrator key for New API when a member has no personal key.'
+												)}
+											</p>
+										</div>
 									{/if}
 									<Permissions
 										bind:permissions

@@ -209,12 +209,24 @@ async def generate_direct_chat_completion(
         return res
 
 
+def get_task_models(request, models=None):
+    """Include the chat's direct model when resolving the current model."""
+    if models is None:
+        models = request.app.state.MODELS
+    direct = getattr(request.state, 'model', None) if getattr(request.state, 'direct', False) else None
+    if direct:
+        return {**dict(models.items()), direct['id']: direct}
+    return models
+
+
 async def generate_chat_completion(
     request: Request,
     form_data: dict,
     user: Any,
     bypass_filter: bool = False,
     bypass_system_prompt: bool = False,
+    *,
+    models=None,
 ):
     log.debug('generate_chat_completion: %s', form_data)
     if BYPASS_MODEL_ACCESS_CONTROL:
@@ -235,21 +247,13 @@ async def generate_chat_completion(
                 **request.state.metadata,
             }
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        # Merge the direct connection model into server models so that
-        # task functions (title, tags, etc.) can resolve a server-side
-        # task model while still having the direct model available.
-        # dict(...items()) is one HGETALL on a Redis-backed pool; ``{**pool}``
-        # would issue HKEYS plus one HGET per model.
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-        log.debug('direct connection to model: %s', request.state.model['id'])
-    else:
-        models = request.app.state.MODELS
-
     model_id = form_data['model']
+    direct_model = getattr(request.state, 'model', None) if getattr(request.state, 'direct', False) else None
+    if models is None:
+        models = (
+            {model_id: direct_model} if direct_model and model_id == direct_model['id'] else request.app.state.MODELS
+        )
+
     # Single lookup — membership check plus getitem would be two Redis
     # round trips on a Redis-backed model pool.
     model = models.get(model_id)
@@ -258,7 +262,7 @@ async def generate_chat_completion(
 
     form_data = strip_image_content_for_non_vision_model(form_data, model)
 
-    if getattr(request.state, 'direct', False) and model_id == getattr(request.state, 'model', {}).get('id'):
+    if direct_model is not None and model is direct_model:
         return await generate_direct_chat_completion(request, form_data, user=user, models=models)
     else:
         # Check if user has access to the model
@@ -322,6 +326,7 @@ async def generate_chat_completion(
                     user,
                     bypass_filter=True,
                     bypass_system_prompt=bypass_system_prompt,
+                    models=models,
                 )
                 # Upstream errors come back as a response object.
                 if not isinstance(response, StreamingResponse):
@@ -338,6 +343,7 @@ async def generate_chat_completion(
                     user,
                     bypass_filter=True,
                     bypass_system_prompt=bypass_system_prompt,
+                    models=models,
                 )
                 if not isinstance(response, dict):
                     return response

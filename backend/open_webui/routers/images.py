@@ -45,6 +45,7 @@ from open_webui.utils.images.comfyui import (
     comfyui_upload_image,
 )
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.personal_billing import is_personal_billing_target, resolve_billing_key
 from open_webui.utils.session_pool import get_session
 from PIL import Image, ImageOps
 from pydantic import BaseModel
@@ -581,6 +582,21 @@ async def upload_image(request, image_data, content_type, metadata, user, db=Non
     }
 
 
+async def _read_image_provider_response(response, base_url):
+    if response.status < 400 or not is_personal_billing_target(base_url):
+        response.raise_for_status()
+        return await response.json(content_type=None)
+    try:
+        body = await response.json(content_type=None)
+    except ValueError:
+        body = await response.text()
+
+    if isinstance(body, dict):
+        error = body.get('error', body)
+        body = error.get('message', error) if isinstance(error, dict) else error
+    raise HTTPException(response.status, detail=str(body))
+
+
 async def upload_openai_response_images(request, response, data, metadata, user, headers, *, base_url):
     images = []
     image_payloads = extract_openai_image_response_data(response)
@@ -662,8 +678,11 @@ async def image_generations(
 
     try:
         if image_config.IMAGE_GENERATION_ENGINE == 'openai':
+            key = await resolve_billing_key(
+                image_config.IMAGES_OPENAI_API_BASE_URL, image_config.IMAGES_OPENAI_API_KEY, user
+            )
             headers = {
-                'Authorization': f'Bearer {image_config.IMAGES_OPENAI_API_KEY}',
+                'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
             }
 
@@ -701,17 +720,19 @@ async def image_generations(
                 headers=headers,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as r:
-                r.raise_for_status()
-                res = await r.json(content_type=None)
+                res = await _read_image_provider_response(r, image_config.IMAGES_OPENAI_API_BASE_URL)
 
             return await upload_openai_response_images(
                 request, res, data, metadata, user, headers, base_url=image_config.IMAGES_OPENAI_API_BASE_URL
             )
 
         elif image_config.IMAGE_GENERATION_ENGINE == 'gemini':
+            key = await resolve_billing_key(
+                image_config.IMAGES_GEMINI_API_BASE_URL, image_config.IMAGES_GEMINI_API_KEY, user
+            )
             headers = {
                 'Content-Type': 'application/json',
-                'x-goog-api-key': image_config.IMAGES_GEMINI_API_KEY,
+                'x-goog-api-key': key,
             }
 
             data = {}
@@ -740,8 +761,7 @@ async def image_generations(
                 headers=headers,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as r:
-                r.raise_for_status()
-                res = await r.json(content_type=None)
+                res = await _read_image_provider_response(r, image_config.IMAGES_GEMINI_API_BASE_URL)
 
             images = []
 
@@ -868,6 +888,8 @@ async def image_generations(
                 )
                 images.append(image_file)
             return images
+    except HTTPException:
+        raise
     except Exception as e:
         error = e
         if isinstance(e, aiohttp.ClientResponseError):
@@ -1010,9 +1032,10 @@ async def image_edits(
 
     try:
         if image_config.IMAGE_EDIT_ENGINE == 'openai':
-            headers = {
-                'Authorization': f'Bearer {image_config.IMAGES_EDIT_OPENAI_API_KEY}',
-            }
+            key = await resolve_billing_key(
+                image_config.IMAGES_EDIT_OPENAI_API_BASE_URL, image_config.IMAGES_EDIT_OPENAI_API_KEY, user
+            )
+            headers = {'Authorization': f'Bearer {key}'}
 
             if ENABLE_FORWARD_USER_INFO_HEADERS:
                 headers = include_user_info_headers(headers, user)
@@ -1071,17 +1094,19 @@ async def image_edits(
                 data=form,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as r:
-                r.raise_for_status()
-                res = await r.json(content_type=None)
+                res = await _read_image_provider_response(r, image_config.IMAGES_EDIT_OPENAI_API_BASE_URL)
 
             return await upload_openai_response_images(
                 request, res, data, metadata, user, headers, base_url=image_config.IMAGES_EDIT_OPENAI_API_BASE_URL
             )
 
         elif image_config.IMAGE_EDIT_ENGINE == 'gemini':
+            key = await resolve_billing_key(
+                image_config.IMAGES_EDIT_GEMINI_API_BASE_URL, image_config.IMAGES_EDIT_GEMINI_API_KEY, user
+            )
             headers = {
                 'Content-Type': 'application/json',
-                'x-goog-api-key': image_config.IMAGES_EDIT_GEMINI_API_KEY,
+                'x-goog-api-key': key,
             }
 
             model = f'{model}:generateContent'
@@ -1116,8 +1141,7 @@ async def image_edits(
                 headers=headers,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as r:
-                r.raise_for_status()
-                res = await r.json(content_type=None)
+                res = await _read_image_provider_response(r, image_config.IMAGES_EDIT_GEMINI_API_BASE_URL)
 
             images = []
             for image in res['candidates']:
@@ -1218,6 +1242,8 @@ async def image_edits(
                 images.append(image_file)
 
             return images
+    except HTTPException:
+        raise
     except Exception as e:
         error = e
         if isinstance(e, aiohttp.ClientResponseError):

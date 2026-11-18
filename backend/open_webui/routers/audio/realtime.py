@@ -7,7 +7,7 @@ import logging
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import aiohttp
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPAuthorizationCredentials
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL, DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FORWARD_USER_INFO_HEADERS
@@ -19,6 +19,7 @@ from open_webui.utils.auth import get_verified_user_by_token
 from open_webui.utils.headers import get_microsoft_entra_id_access_token, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.models import check_model_access, get_all_models
+from open_webui.utils.personal_billing import resolve_billing_key
 from open_webui.utils.session_pool import get_session
 from open_webui.utils.voice_avatar import avatar_animation_tools
 
@@ -308,7 +309,7 @@ class CallProtocol:
         raise ValueError('Unsupported call command')
 
 
-async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
+async def _get_realtime_connection(config: dict, user=None) -> tuple[str, dict[str, str]]:
     provider = config.get('audio.realtime.provider', 'openai')
     auth_type = config.get('audio.realtime.auth_type', 'api_key')
     if provider not in {'openai', 'azure'} or auth_type not in {'api_key', 'microsoft_entra_id'}:
@@ -350,7 +351,9 @@ async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
             raise ValueError('Unable to obtain a Microsoft Entra ID token for Realtime calls')
         headers = {'Authorization': f'Bearer {token}'}
     else:
-        key = config.get('audio.realtime.openai.api_key')
+        key = await resolve_billing_key(
+            config.get('audio.realtime.openai.api_base_url'), config.get('audio.realtime.openai.api_key'), user
+        )
         if not key:
             raise ValueError('Configure the Realtime API key')
         headers = {'api-key': key} if provider == 'azure' else {'Authorization': f'Bearer {key}'}
@@ -447,7 +450,7 @@ async def realtime_call(ws: WebSocket):
             raise ValueError('Configure the Realtime model, voice, and transcription model')
         async with asyncio.timeout(30):
             async with asyncio.timeout(15):
-                ws_url, headers = await _get_realtime_connection(config)
+                ws_url, headers = await _get_realtime_connection(config, user=user)
                 if ENABLE_FORWARD_USER_INFO_HEADERS:
                     headers = include_user_info_headers(headers, user)
                 session = await get_session()
@@ -576,6 +579,9 @@ async def realtime_call(ws: WebSocket):
         pass
     except asyncio.CancelledError:
         raise
+    except HTTPException as exc:
+        with contextlib.suppress(Exception):
+            await ws.send_json({'type': 'bridge.error', 'message': exc.detail})
     except Exception as exc:
         # Only our own validation errors are safe to show. Never stringify provider exceptions.
         detail = (

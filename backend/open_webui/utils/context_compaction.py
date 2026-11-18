@@ -418,17 +418,18 @@ async def _generate_summary(
     summary_prompt_template: str,
     bypass_system_prompt: bool = False,
 ) -> str:
-    from open_webui.utils.chat import generate_chat_completion
-
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {**dict(models.items()), request.state.model['id']: request.state.model}
+    from open_webui.utils.chat import generate_chat_completion, get_task_models
 
     task_config = await Config.get_many(
         'task.model.params',
         'chat.context_compaction.model',
     )
     context_compaction_model = task_config.get('chat.context_compaction.model')
-    task_model_id = context_compaction_model if context_compaction_model in models else model_id
+    if context_compaction_model and context_compaction_model in models:
+        task_model_id = context_compaction_model
+    else:
+        task_model_id = model_id
+        models = get_task_models(request, models)
     if task_model_id not in models:
         raise ValueError('No available model for context compaction')
 
@@ -470,11 +471,13 @@ async def _generate_summary(
         'task': 'context_compaction',
     }
 
-    # Replaying the chat request unchanged lets the provider read the history from its prompt cache.
+    direct_model = getattr(request.state, 'model', None) if getattr(request.state, 'direct', False) else None
+    # Replay can reuse the provider's prompt cache only when summarizing with the same model and settings.
     # A repeated or transformed boundary cannot safely identify the history to discard.
     if (
         form_data
         and task_model_id == model_id
+        and (not direct_model or direct_model['id'] != model_id or models[task_model_id] is direct_model)
         and has_unique_prefix
         and sum(_message_prefix(message) == recent_message_prefix for message in form_data['messages']) == 1
     ):
@@ -506,6 +509,7 @@ async def _generate_summary(
                 form_data=apply_params_to_form_data(payload, models[task_model_id], task_model_params),
                 user=user,
                 bypass_system_prompt=bypass_system_prompt,
+                models=models,
             )
         except Exception:
             response = None
@@ -522,7 +526,7 @@ async def _generate_summary(
     }
 
     payload = apply_params_to_form_data(payload, models[task_model_id], task_model_params)
-    response = await generate_chat_completion(request, form_data=payload, user=user)
+    response = await generate_chat_completion(request, form_data=payload, user=user, models=models)
     summary = _response_text(response).strip()
     if summary:
         return summary

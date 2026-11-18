@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 import time
+from functools import partial
 from itertools import zip_longest
 from typing import Any, Optional
 
@@ -335,8 +336,9 @@ async def retrieve_external_knowledge_for_connection(
         raise RuntimeError(f'Unsupported external knowledge provider: {connection.get("provider")}')
 
     embedding_function = getattr(request.app.state, 'EMBEDDING_FUNCTION', None)
+    embed = partial(embedding_function, user=user) if embedding_function else None
     query_chunks = await asyncio.gather(
-        *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries)
+        *(retrieve(connection, auth_config, knowledge, query, count, embed) for query in queries)
     )
 
     # Score direction differs per provider and metric, so merge by rank

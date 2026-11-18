@@ -3,7 +3,6 @@ import { config, selectedTerminalId, selectedFolder, chatId } from '$lib/stores'
 import { WEBUI_BASE_URL } from '$lib/constants';
 import { convertOpenApiToToolPayload, resolveSchema } from '$lib/utils';
 import { normalizeTags } from '$lib/utils/tags';
-import { getOpenAIModelsDirect } from './openai';
 
 const TOOL_SERVER_FETCH_TIMEOUT = 10000;
 
@@ -24,7 +23,16 @@ const OPENAPI_HTTP_METHODS = new Set([
 // and let those who wait receive an answer worthy of their patience.
 export const getModels = async (
 	token: string = '',
-	connections: object | null = null,
+	connections:
+		| {
+				OPENAI_API_BASE_URLS: string[];
+				OPENAI_API_CONFIGS: Record<
+					string,
+					{ enable?: boolean; model_ids?: string[]; prefix_id?: string; tags?: any }
+				>;
+		  }
+		| false
+		| null = null,
 	base: boolean = false,
 	refresh: boolean = false,
 	context?: { terminalId: string | null; chatId?: string | null; cwd?: string | null }
@@ -78,127 +86,29 @@ export const getModels = async (
 		throw error;
 	}
 
-	let models = res?.data ?? [];
+	const models = res?.data ?? [];
+	if (!connections || base || !Array.isArray(connections.OPENAI_API_BASE_URLS)) return models;
 
-	if (connections && !base) {
-		let localModels = [];
+	const modelsById = new Map<string, any>(models.map((model: { id: string }) => [model.id, model]));
+	for (const [urlIdx] of connections.OPENAI_API_BASE_URLS.entries()) {
+		const apiConfig = connections.OPENAI_API_CONFIGS?.[urlIdx];
+		if (!apiConfig || apiConfig.enable === false) continue;
 
-		if (connections) {
-			const OPENAI_API_BASE_URLS = connections.OPENAI_API_BASE_URLS;
-			const OPENAI_API_KEYS = connections.OPENAI_API_KEYS;
-			const OPENAI_API_CONFIGS = connections.OPENAI_API_CONFIGS;
-
-			const requests = [];
-			for (const idx in OPENAI_API_BASE_URLS) {
-				const url = OPENAI_API_BASE_URLS[idx];
-
-				if (idx.toString() in OPENAI_API_CONFIGS) {
-					const apiConfig = OPENAI_API_CONFIGS[idx.toString()] ?? {};
-
-					const enable = apiConfig?.enable ?? true;
-					const modelIds = apiConfig?.model_ids ?? [];
-
-					if (enable) {
-						if (modelIds.length > 0) {
-							const modelList = {
-								object: 'list',
-								data: modelIds.map((modelId) => ({
-									id: modelId,
-									name: modelId,
-									owned_by: 'openai',
-									openai: { id: modelId },
-									urlIdx: idx
-								}))
-							};
-
-							requests.push(
-								(async () => {
-									return modelList;
-								})()
-							);
-						} else {
-							requests.push(
-								(async () => {
-									return await getOpenAIModelsDirect(url, OPENAI_API_KEYS[idx])
-										.then((res) => {
-											return res;
-										})
-										.catch((err) => {
-											return {
-												object: 'list',
-												data: [],
-												urlIdx: idx
-											};
-										});
-								})()
-							);
-						}
-					} else {
-						requests.push(
-							(async () => {
-								return {
-									object: 'list',
-									data: [],
-									urlIdx: idx
-								};
-							})()
-						);
-					}
-				}
-			}
-
-			const responses = await Promise.all(requests);
-
-			for (const idx in responses) {
-				const response = responses[idx];
-				const apiConfig = OPENAI_API_CONFIGS[idx.toString()] ?? {};
-
-				let models = Array.isArray(response) ? response : (response?.data ?? []);
-				models = models.map((model) => ({ ...model, openai: { id: model.id }, urlIdx: idx }));
-
-				const prefixId = apiConfig.prefix_id;
-				if (prefixId) {
-					for (const model of models) {
-						model.id = `${prefixId}.${model.id}`;
-					}
-				}
-
-				const tags = normalizeTags(apiConfig.tags);
-				if (tags.length > 0) {
-					for (const model of models) {
-						model.tags = tags;
-					}
-				}
-
-				localModels = localModels.concat(models);
-			}
+		const tags = normalizeTags(apiConfig.tags);
+		for (const modelId of apiConfig.model_ids ?? []) {
+			const id = apiConfig.prefix_id ? `${apiConfig.prefix_id}.${modelId}` : modelId;
+			modelsById.set(id, {
+				id,
+				name: modelId,
+				owned_by: 'openai',
+				openai: { id: modelId },
+				urlIdx,
+				direct: true,
+				...(tags.length > 0 ? { tags } : {})
+			});
 		}
-
-		models = models.concat(
-			localModels.map((model) => ({
-				...model,
-				name: model?.name ?? model?.id,
-				direct: true
-			}))
-		);
-
-		// Remove duplicates
-		const modelsMap = {};
-		for (const model of models) {
-			const existing = modelsMap[model.id];
-			modelsMap[model.id] = existing
-				? {
-						...existing,
-						...model,
-						info: existing.info ?? model.info
-					}
-				: model;
-		}
-
-		models = Object.values(modelsMap);
 	}
-
-	return models;
+	return [...modelsById.values()];
 };
 
 export const unloadModel = async (token: string, model: string) => {

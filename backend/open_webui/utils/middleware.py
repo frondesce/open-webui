@@ -153,7 +153,7 @@ from open_webui.utils.skills import (
     strip_skill_mentions,
 )
 from open_webui.utils.task import (
-    get_task_model_id,
+    select_task_model,
     parse_follow_ups,
     rag_template,
     tools_function_calling_generation_template,
@@ -1138,11 +1138,12 @@ async def chat_completion_tools_handler(
         'task.model.external',
         'task.tools.prompt_template',
     )
-    task_model_id = get_task_model_id(
+    task_model_id, task_models = select_task_model(
         body['model'],
         task_config.get('task.model.default'),
         task_config.get('task.model.external'),
         models,
+        request.app.state.MODELS,
     )
 
     skip_files = False
@@ -1161,7 +1162,7 @@ async def chat_completion_tools_handler(
     payload = get_tools_function_calling_payload(body['messages'], task_model_id, tools_function_calling_prompt)
 
     try:
-        response = await generate_chat_completion(request, form_data=payload, user=user)
+        response = await generate_chat_completion(request, form_data=payload, user=user, models=task_models)
         log.debug('response=%r', response)
         content = await get_content_from_response(response)
         log.debug('content=%r', content)
@@ -2334,11 +2335,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     else:
         models = request.app.state.MODELS
 
-    task_model_id = get_task_model_id(
+    task_model_id, task_models = select_task_model(
         form_data['model'],
         await Config.get('task.model.default'),
         await Config.get('task.model.external'),
         models,
+        request.app.state.MODELS,
     )
 
     events = []
@@ -2845,7 +2847,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     user,
                     {
                         **extra_params,
-                        '__model__': models[task_model_id],
+                        '__model__': task_models[task_model_id],
                         '__messages__': form_data['messages'],
                         '__files__': metadata.get('files') or [],
                     },

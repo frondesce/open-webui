@@ -50,6 +50,7 @@ from open_webui.utils.payload import (
     apply_system_prompt_to_body,
 )
 from open_webui.utils.response import convert_responses_usage_to_chat_completions, get_responses_finish_reason
+from open_webui.utils.personal_billing import resolve_personal_billing_key
 from open_webui.utils.session_pool import (
     cleanup_response,
     get_client_timeout,
@@ -254,6 +255,28 @@ async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
     return url, key, api_config
 
 
+async def get_billable_openai_connection(idx: int, user: UserModel) -> tuple[str, str, dict]:
+    url, key, api_config = await get_openai_connection(idx)
+    personal_key = await resolve_personal_billing_key(url, user)
+    if personal_key is None:
+        return url, key, api_config
+
+    headers = api_config.get('headers')
+    return (
+        url,
+        personal_key,
+        {
+            **api_config,
+            'auth_type': 'bearer',
+            'headers': {
+                name: value
+                for name, value in (headers.items() if isinstance(headers, dict) else ())
+                if name.lower() not in {'authorization', 'api-key', 'x-api-key', 'x-goog-api-key', 'mj-api-secret'}
+            },
+        },
+    )
+
+
 async def clear_models_cache(request: Request):
     await get_all_models.cache.clear()
     redis = getattr(request.app.state, 'redis', None)
@@ -386,7 +409,7 @@ async def get_anthropic_request_target(request: Request, form_data: dict, user: 
     if not model or 'urlIdx' not in model:
         raise HTTPException(status_code=404, detail=ERROR_MESSAGES.MODEL_NOT_FOUND())
 
-    url, key, api_config = await get_openai_connection(model['urlIdx'])
+    url, key, api_config = await get_billable_openai_connection(model['urlIdx'], user)
     prefix_id = api_config.get('prefix_id')
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
 
@@ -533,7 +556,7 @@ async def speech(request: Request, user=Depends(get_verified_user)):
         if file_path.is_file():
             return FileResponse(file_path)
 
-        url, key, api_config = await get_openai_connection(idx)
+        url, key, api_config = await get_billable_openai_connection(idx, user)
 
         headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
 
@@ -1470,7 +1493,7 @@ async def generate_chat_completion(
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    url, key, api_config = await get_openai_connection(idx)
+    url, key, api_config = await get_billable_openai_connection(idx, user)
 
     prefix_id = api_config.get('prefix_id', None)
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
@@ -1705,7 +1728,7 @@ async def embeddings(request: Request, form_data: dict, user):
     if model_id in models:
         idx = models[model_id]['urlIdx']
 
-    url, key, api_config = await get_openai_connection(idx)
+    url, key, api_config = await get_billable_openai_connection(idx, user)
 
     form_data['model'] = strip_provider_model_prefix(form_data['model'], api_config.get('prefix_id'))
     # Prepare payload/body
@@ -1839,7 +1862,7 @@ async def responses(
         if model_id in models:
             idx = models[model_id]['urlIdx']
 
-    url, key, api_config = await get_openai_connection(idx)
+    url, key, api_config = await get_billable_openai_connection(idx, user)
 
     payload['model'] = strip_provider_model_prefix(payload['model'], api_config.get('prefix_id'))
     body = JSONCodec.dumps(payload)
@@ -1959,7 +1982,7 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
         if model_id in models:
             idx = models[model_id]['urlIdx']
 
-    url, key, api_config = await get_openai_connection(idx)
+    url, key, api_config = await get_billable_openai_connection(idx, user)
     base_url = url
 
     r = None

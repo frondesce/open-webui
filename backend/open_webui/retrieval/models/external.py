@@ -1,11 +1,12 @@
+import asyncio
 import logging
 from typing import List, Optional, Tuple
-from urllib.parse import quote
 
 import requests
 from open_webui.env import ENABLE_FORWARD_USER_INFO_HEADERS, REQUESTS_VERIFY
 from open_webui.retrieval.models.base_reranker import BaseReranker
 from open_webui.utils.headers import include_user_info_headers
+from open_webui.utils.personal_billing import resolve_billing_key
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +24,11 @@ class ExternalReranker(BaseReranker):
         self.model = model
         self.timeout = timeout
 
-    def predict(self, sentences: List[Tuple[str, str]], user=None) -> Optional[List[float]]:
+    async def apredict(self, sentences: List[Tuple[str, str]], user=None) -> Optional[List[float]]:
+        key = await resolve_billing_key(self.url.rstrip('/').removesuffix('/rerank'), self.api_key, user)
+        return await asyncio.to_thread(self.predict, sentences, user=user, key=key)
+
+    def predict(self, sentences: List[Tuple[str, str]], user=None, *, key=None) -> Optional[List[float]]:
         query = sentences[0][0]
         docs = [i[1] for i in sentences]
 
@@ -39,7 +44,7 @@ class ExternalReranker(BaseReranker):
 
             headers = {
                 'Content-Type': 'application/json',
-                'Authorization': f'Bearer {self.api_key}',
+                'Authorization': f'Bearer {self.api_key if key is None else key}',
             }
 
             if ENABLE_FORWARD_USER_INFO_HEADERS and user:

@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -20,16 +20,16 @@ from open_webui.constants import ERROR_MESSAGES, TASKS
 from open_webui.models.config import Config
 from open_webui.routers.pipelines import process_pipeline_inlet_filter
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.chat import generate_chat_completion, get_task_models
 from open_webui.utils.payload import apply_params_to_form_data
 from open_webui.utils.task import (
     autocomplete_generation_template,
     emoji_generation_template,
     follow_up_generation_template,
-    get_task_model_id,
     image_prompt_generation_template,
     moa_response_generation_template,
     query_generation_template,
+    select_task_model,
     tags_generation_template,
     title_generation_template,
 )
@@ -78,7 +78,7 @@ def apply_task_model_params(payload: dict, models: dict, task_model_id: str, par
     return apply_params_to_form_data(payload, model, params or None)
 
 
-async def get_task_model_generation_config(default_model_id: str, models) -> tuple[str, dict]:
+async def get_task_model_generation_config(request: Request, default_model_id: str, models) -> tuple[str, dict, Any]:
     config = await Config.get_many(
         'task.model.default',
         'task.model.external',
@@ -88,15 +88,21 @@ async def get_task_model_generation_config(default_model_id: str, models) -> tup
     if not isinstance(params, dict):
         params = {}
 
-    return (
-        get_task_model_id(
-            default_model_id,
-            config.get('task.model.default'),
-            config.get('task.model.external'),
-            models,
-        ),
-        {key: value for key, value in params.items() if value is not None and value != ''},
+    model_id, models = select_task_model(
+        default_model_id,
+        config.get('task.model.default'),
+        config.get('task.model.external'),
+        models,
+        request.app.state.MODELS,
     )
+    return model_id, {key: value for key, value in params.items() if value is not None and value != ''}, models
+
+
+async def _generate_task_completion(request: Request, payload: dict, user, models):
+    try:
+        return await generate_chat_completion(request, form_data=payload, user=user, models=models)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={'detail': exc.detail}, headers=exc.headers)
 
 
 # Task Endpoints
@@ -146,13 +152,7 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
             content={'detail': 'Title generation is disabled'},
         )
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if not model_id:
@@ -166,7 +166,7 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, models = await get_task_model_generation_config(request, model_id, models)
     if task_model_id not in models or task_model_id.startswith('agent:'):
         return JSONResponse(content={'detail': 'No task model configured for agent chat titles'})
 
@@ -204,7 +204,7 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -221,13 +221,7 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
             content={'detail': 'Follow-up generation is disabled'},
         )
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if model_id not in models:
@@ -236,7 +230,7 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, models = await get_task_model_generation_config(request, model_id, models)
 
     log.debug('generating chat title using model %s for user %s ', task_model_id, user.email)
 
@@ -271,7 +265,7 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -288,13 +282,7 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
             content={'detail': 'Tags generation is disabled'},
         )
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if model_id not in models:
@@ -303,7 +291,7 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, models = await get_task_model_generation_config(request, model_id, models)
 
     log.debug('generating chat tags using model %s for user %s ', task_model_id, user.email)
 
@@ -336,7 +324,7 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         log.error(f'Error generating chat completion: {e}')
         return JSONResponse(
@@ -347,13 +335,7 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
 
 @router.post('/image_prompt/completions')
 async def generate_image_prompt(request: Request, form_data: dict, user=Depends(get_verified_user)):
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if model_id not in models:
@@ -362,7 +344,7 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, models = await get_task_model_generation_config(request, model_id, models)
 
     log.debug('generating image prompt using model %s for user %s ', task_model_id, user.email)
 
@@ -395,7 +377,7 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         log.error('Exception occurred', exc_info=True)
         return JSONResponse(
@@ -424,13 +406,7 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
         log.info('Reusing cached queries')
         return request.state.cached_queries
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if model_id not in models:
@@ -439,7 +415,7 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, models = await get_task_model_generation_config(request, model_id, models)
 
     log.debug('generating %s queries using model %s for user %s', type, task_model_id, user.email)
 
@@ -472,7 +448,7 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -500,13 +476,7 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
                 detail=ERROR_MESSAGES.INPUT_TOO_LONG(autocomplete_input_max_length),
             )
 
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if model_id not in models and not model_id.startswith('agent:'):
@@ -515,7 +485,7 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, task_model_params = await get_task_model_generation_config(model_id, models)
+    task_model_id, task_model_params, models = await get_task_model_generation_config(request, model_id, models)
     if task_model_id not in models or task_model_id.startswith('agent:'):
         return JSONResponse(content={'detail': 'No task model configured for agent autocompletion'})
 
@@ -550,7 +520,7 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
     payload = apply_task_model_params(payload, models, task_model_id, task_model_params)
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         log.error(f'Error generating chat completion: {e}')
         return JSONResponse(
@@ -561,13 +531,7 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
 
 @router.post('/emoji/completions')
 async def generate_emoji(request: Request, form_data: dict, user=Depends(get_verified_user)):
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
     if model_id not in models:
@@ -576,7 +540,7 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    task_model_id, _ = await get_task_model_generation_config(model_id, models)
+    task_model_id, _, models = await get_task_model_generation_config(request, model_id, models)
 
     log.debug('generating emoji using model %s for user %s ', task_model_id, user.email)
 
@@ -605,7 +569,7 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
     payload = apply_task_model_params(payload, models, task_model_id, {'max_tokens': 4})
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -615,13 +579,7 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
 
 @router.post('/moa/completions')
 async def generate_moa_response(request: Request, form_data: dict, user=Depends(get_verified_user)):
-    if getattr(request.state, 'direct', False) and hasattr(request.state, 'model'):
-        models = {
-            **dict(request.app.state.MODELS.items()),
-            request.state.model['id']: request.state.model,
-        }
-    else:
-        models = request.app.state.MODELS
+    models = get_task_models(request)
 
     model_id = form_data['model']
 
@@ -658,7 +616,7 @@ async def generate_moa_response(request: Request, form_data: dict, user=Depends(
         raise e
 
     try:
-        return await generate_chat_completion(request, form_data=payload, user=user)
+        return await _generate_task_completion(request, payload, user, models)
     except Exception as e:
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
