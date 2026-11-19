@@ -2,7 +2,7 @@
 
 Maintenance checklist for the differences retained in this fork. For user-facing features and installation, see the [fork homepage](../.github/README.md).
 
-Comparison baseline: upstream 0.13.3, `b0e6098e9`.
+Comparison baseline: upstream 0.13.4, `0666e59d2`.
 
 Update entries in place when upstream changes. Remove entries when a patch is retired or fully covered upstream; Git history preserves earlier decisions. Keep validation results in commit or PR descriptions.
 
@@ -10,6 +10,7 @@ Update entries in place when upstream changes. Remove entries when a patch is re
 
 | Patch | Reason to retain |
 | --- | --- |
+| [New API personal billing](../backend/open_webui/utils/personal_billing.py) | Use each user's gateway key with shared models and optionally override matching chat model IDs. The account settings read existing Direct Connections entries for the billing gateway. |
 | [Provider-native tool merging](../backend/open_webui/utils/payload.py) | Append model-parameter tools after WebUI resolves callable tools, with deduplication. Upstream does not provide this merge behavior. |
 | [Reasoning replay](../backend/open_webui/utils/misc.py) | Automatically recognize supported DeepSeek, MiMo and Kimi versions and explicit reasoning capabilities. Upstream relies on provider configuration for native reasoning replay. |
 | [JSON tool continuation answers](../backend/open_webui/utils/middleware.py) | Display non-streaming answers and nested provider errors when a streaming continuation was requested. Upstream primarily handles streaming answers. |

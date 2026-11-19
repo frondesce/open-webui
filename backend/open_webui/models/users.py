@@ -131,8 +131,15 @@ class InterfaceSettings(BaseModel):
     floatingActionButtons: list[InterfaceFloatingActionButton] | None = None
 
 
+class PersonalBillingSettings(BaseModel):
+    url: str
+    key: str
+    model_ids: list[str] | None = None
+
+
 class UserSettings(BaseModel):
     ui: dict | None = {}
+    personal_billing: PersonalBillingSettings | None = Field(default=None, exclude=True)
     model_config = ConfigDict(extra='allow')
     pass
 
@@ -863,6 +870,9 @@ class UsersTable:
             from open_webui.models.chat_views import ChatViewState
 
             await session.execute(delete(ChatViewState).where(ChatViewState.user_id == id))
+            from open_webui.models.access_grants import AccessGrant
+
+            await session.execute(delete(AccessGrant).filter_by(principal_type='user', principal_id=id))
             await session.execute(delete(User).where(User.id == id))
             await session.commit()
             return True

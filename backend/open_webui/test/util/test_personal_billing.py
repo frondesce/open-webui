@@ -10,13 +10,14 @@ from fastapi import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from open_webui.retrieval import utils as retrieval
-from open_webui.routers import images, openai, tasks
+from open_webui.models.users import UserSettings
+from open_webui.routers import images, openai, tasks, users, videos
 from open_webui.utils import chat, context_compaction, personal_billing
 
 GATEWAY = 'https://gateway.example/v1'
 
 
-def user_with_key(key=None, *, url=GATEWAY, role='user'):
+def user_with_key(key=None, *, url=GATEWAY, role='user', model_ids=(), prefix_id=None):
     return SimpleNamespace(
         id='user',
         email='user@example.com',
@@ -27,7 +28,14 @@ def user_with_key(key=None, *, url=GATEWAY, role='user'):
                 'directConnections': {
                     'OPENAI_API_BASE_URLS': [url],
                     'OPENAI_API_KEYS': [key],
-                    'OPENAI_API_CONFIGS': {'0': {'enable': True, 'auth_type': 'bearer'}},
+                    'OPENAI_API_CONFIGS': {
+                        '0': {
+                            'enable': True,
+                            'auth_type': 'bearer',
+                            'model_ids': list(model_ids),
+                            'prefix_id': prefix_id,
+                        }
+                    },
                 }
             }
         ),
@@ -36,7 +44,8 @@ def user_with_key(key=None, *, url=GATEWAY, role='user'):
 
 @pytest.fixture(autouse=True)
 def billing_gateway(monkeypatch):
-    monkeypatch.setattr(personal_billing, 'PERSONAL_BILLING_BASE_URL', GATEWAY)
+    for module in (personal_billing, openai, users):
+        monkeypatch.setattr(module, 'PERSONAL_BILLING_BASE_URL', GATEWAY)
 
 
 def test_personal_key_takes_priority_over_group_and_admin_role(monkeypatch):
@@ -79,13 +88,42 @@ def test_group_fallback_keeps_the_connection_authentication(monkeypatch):
     assert headers['Authorization'] == 'Bearer shared'
 
 
+def test_account_settings_keep_legacy_models_and_do_not_return_the_key(monkeypatch):
+    async def check():
+        user = user_with_key('legacy', model_ids=['gateway-model'], prefix_id='my')
+        assert await users.get_user_personal_billing(user) == {'has_key': True, 'model_ids': ['my.gateway-model']}
+
+        async def update(user_id, settings, db):
+            user.settings = UserSettings.model_validate({'ui': user.settings.ui, **settings})
+            return user
+
+        monkeypatch.setattr(users.Users, 'update_user_settings_by_id', update)
+        result = await users.update_user_personal_billing(
+            users.PersonalBillingForm(key='new-key', model_ids=['my.gateway-model', 'extra', 'extra']), user, None
+        )
+        assert result == {'has_key': True, 'model_ids': ['my.gateway-model', 'extra']}
+        assert 'personal_billing' not in user.settings.model_dump()
+        catalog = personal_billing.get_personal_billing_models(user)
+        assert catalog['my.gateway-model']['openai']['id'] == 'gateway-model'
+        assert catalog['extra']['openai']['id'] == 'extra'
+        assert personal_billing.get_personal_billing_key(user) == 'new-key'
+
+        result = await users.update_user_personal_billing(
+            users.PersonalBillingForm(key='', model_ids=['extra']), user, None
+        )
+        assert result == {'has_key': False, 'model_ids': ['extra']}
+        assert personal_billing.get_personal_billing_key(user) is None
+        assert personal_billing.get_personal_billing_models(user) == {}
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize('configured_model', [None, 'shared'])
 def test_summary_replays_personal_prompt_only_when_using_current_model(monkeypatch, configured_model):
     managed_model = {'id': 'shared'}
-    personal_model = {'id': 'shared', 'direct': True}
     models = {'shared': managed_model}
     request = SimpleNamespace(
-        state=SimpleNamespace(direct=True, model=personal_model),
+        state=SimpleNamespace(),
         app=SimpleNamespace(state=SimpleNamespace(MODELS=models)),
     )
     compacted = [{'role': 'user', 'content': 'older conversation'}]
@@ -100,10 +138,8 @@ def test_summary_replays_personal_prompt_only_when_using_current_model(monkeypat
     )
     monkeypatch.setattr(context_compaction, 'prompt_template', AsyncMock(side_effect=lambda value, _: value))
     response = {'choices': [{'message': {'content': 'summary'}}]}
-    managed = AsyncMock(return_value=response)
-    direct = AsyncMock(return_value=response)
-    monkeypatch.setattr(chat, 'generate_openai_chat_completion', managed)
-    monkeypatch.setattr(chat, 'generate_direct_chat_completion', direct)
+    completion = AsyncMock(return_value=response)
+    monkeypatch.setattr(chat, 'generate_openai_chat_completion', completion)
     monkeypatch.setattr(chat, 'check_model_access', AsyncMock())
 
     result = asyncio.run(
@@ -113,7 +149,7 @@ def test_summary_replays_personal_prompt_only_when_using_current_model(monkeypat
                 'messages': [{'role': 'system', 'content': 'personal preset'}, *compacted, *recent],
                 'tools': [{'type': 'personal_tool'}],
             },
-            user_with_key('personal'),
+            user_with_key('personal', model_ids=['shared']),
             'shared',
             models,
             compacted,
@@ -124,16 +160,15 @@ def test_summary_replays_personal_prompt_only_when_using_current_model(monkeypat
     )
 
     assert result == 'summary'
+    completion.assert_awaited_once()
+    payload = completion.call_args.kwargs['form_data']
+    selected_model = completion.call_args.kwargs['resolved_model']
     if configured_model:
-        managed.assert_awaited_once()
-        direct.assert_not_awaited()
-        payload = managed.call_args.kwargs['form_data']
+        assert selected_model is managed_model
         assert payload['messages'] == [{'role': 'user', 'content': 'Summarize'}]
         assert 'tools' not in payload
     else:
-        direct.assert_awaited_once()
-        managed.assert_not_awaited()
-        payload = direct.call_args.args[1]
+        assert selected_model['personal_billing_model']
         assert payload['messages'][0] == {'role': 'system', 'content': 'personal preset'}
         assert payload['tools'] == [{'type': 'personal_tool'}]
     assert payload['temperature'] == 0.1
@@ -148,12 +183,9 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
             'urlIdx': 0,
             'info': {'params': {'max_tokens': 77}},
         }
-        personal_model = {'id': 'same', 'direct': True, 'info': {'params': {'max_tokens': 33}}}
-        user = user_with_key('personal')
+        user = user_with_key('personal', model_ids=['same'])
         request = SimpleNamespace(
-            state=SimpleNamespace(
-                direct=True, model=personal_model, metadata={'session_id': 'session', 'user_id': user.id}
-            ),
+            state=SimpleNamespace(metadata={'session_id': 'session', 'user_id': user.id}),
             app=SimpleNamespace(state=SimpleNamespace(MODELS={'same': model}, OPENAI_MODELS={'same': model})),
         )
 
@@ -180,21 +212,17 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
             tasks, 'process_pipeline_inlet_filter', AsyncMock(side_effect=lambda _, payload, *_a: payload)
         )
         monkeypatch.setattr(chat, 'check_model_access', AsyncMock())
-        event_caller = AsyncMock(return_value={'chat': 'personal model'})
-        monkeypatch.setattr(chat, 'get_event_call', AsyncMock(return_value=event_caller))
 
         message = {'role': 'user', 'content': 'hello'}
         assert await chat.generate_chat_completion(request, {'model': 'same', 'messages': [message]}, user) == {
-            'chat': 'personal model'
+            'choices': []
         }
-        assert await tasks.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {
-            'chat': 'personal model'
-        }
-        event = event_caller.call_args.args[0]
-        assert event['type'] == 'request:chat:completion'
-        assert event['data']['model'] is personal_model
-        assert event['data']['form_data']['max_tokens'] == 33
-        upstream.assert_not_awaited()
+        sent = upstream.call_args.kwargs
+        assert 'max_tokens' not in openai.JSONCodec.loads(sent['data'])
+        assert sent['headers']['Authorization'] == 'Bearer personal'
+
+        assert await tasks.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {'choices': []}
+        assert openai.JSONCodec.loads(upstream.call_args.kwargs['data'])['max_tokens'] == 1000
 
         task_config.return_value = {'task.model.external': 'same'}
         assert await tasks.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {'choices': []}
@@ -204,7 +232,6 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
         assert payload['max_tokens'] == 77
         assert sent['headers']['Authorization'] == 'Bearer personal'
         assert 'authorization' not in sent['headers']
-        assert event_caller.await_count == 2
         _, system_key, _ = await openai.get_openai_connection(0)
         assert system_key == 'shared'
 
@@ -221,22 +248,26 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
     asyncio.run(check())
 
 
-def test_image_and_rag_requests_use_personal_key(monkeypatch):
+def test_image_video_and_rag_requests_use_personal_key(monkeypatch):
     async def check():
-        image_settings = SimpleNamespace(
-            IMAGE_GENERATION_ENGINE='openai',
-            IMAGE_GENERATION_MODEL='image-model',
-            IMAGE_SIZE=None,
-            IMAGES_OPENAI_API_KEY='shared-image',
-            IMAGES_OPENAI_API_BASE_URL=GATEWAY,
-            IMAGES_OPENAI_API_VERSION=None,
-            IMAGES_OPENAI_API_PARAMS=None,
+        connection = {
+            'type': 'openai',
+            'url': GATEWAY,
+            'key': 'shared-media',
+            'config': {'headers': {'authorization': 'Bearer shared-media'}},
+        }
+        monkeypatch.setattr(images, 'resolve_image_model', AsyncMock(return_value=(connection, 'image-model')))
+        monkeypatch.setattr(videos, 'resolve_video_model', AsyncMock(return_value=(connection, 'video-model')))
+        response = SimpleNamespace(
+            status=403,
+            ok=False,
+            reason='Forbidden',
+            text=AsyncMock(return_value='{"error": {"message": "Quota exhausted"}}'),
         )
-        monkeypatch.setattr(images, 'get_image_config', AsyncMock(return_value=image_settings))
-        response = SimpleNamespace(status=403, json=AsyncMock(return_value={'error': {'message': 'Quota exhausted'}}))
         post = MagicMock()
         post.return_value.__aenter__.return_value = response
         monkeypatch.setattr(images, 'get_session', AsyncMock(return_value=SimpleNamespace(post=post)))
+        monkeypatch.setattr(videos, 'get_session', AsyncMock(return_value=SimpleNamespace(post=post)))
 
         user = user_with_key('personal')
         with pytest.raises(HTTPException) as exc_info:
@@ -244,7 +275,13 @@ def test_image_and_rag_requests_use_personal_key(monkeypatch):
         assert exc_info.value.status_code == 403
         assert exc_info.value.detail == 'Quota exhausted'
         assert post.call_args.kwargs['headers']['Authorization'] == 'Bearer personal'
+        assert 'authorization' not in post.call_args.kwargs['headers']
         assert post.call_args.kwargs['url'] == f'{GATEWAY}/images/generations'
+        with pytest.raises(HTTPException) as exc_info:
+            await videos.video_generations(None, videos.CreateVideoForm(prompt='a video'), user=user)
+        assert exc_info.value.detail == 'Quota exhausted'
+        assert post.call_args.kwargs['headers']['Authorization'] == 'Bearer personal'
+        assert post.call_args.kwargs['url'] == f'{GATEWAY}/videos'
 
         session = MagicMock()
         session.post.return_value.__aenter__.return_value = SimpleNamespace(

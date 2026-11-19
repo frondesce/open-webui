@@ -148,7 +148,7 @@ def test_convert_output_to_messages_preserves_reasoning_content_for_tool_call_re
     assert convert_output_to_messages(output, raw=True, reasoning_format='reasoning_content') == [
         {
             'role': 'assistant',
-            'content': '',
+            'content': None,
             'tool_calls': [
                 {
                     'id': 'call_1',
@@ -316,7 +316,7 @@ def test_process_messages_with_output_preserves_deepseek_v4_final_tool_turn_reas
     assert deepseek_result == [
         {
             'role': 'assistant',
-            'content': '',
+            'content': None,
             'tool_calls': [
                 {
                     'id': 'call_1',
@@ -479,6 +479,7 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
     from starlette.responses import JSONResponse, StreamingResponse
 
     from open_webui.utils import middleware
+    from open_webui.utils.context_compaction import MessageSplit
     from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
 
     requests = []
@@ -512,7 +513,6 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
     async def generate(request, form_data, user, **kwargs):
         requests.append(copy.deepcopy(form_data))
         if follow_up == 'limit':
-            assert form_data['tools'] == []
             assert form_data['tool_choice'] == 'none'
             return stream({'content': 'Final answer from tool results.'})
         if len(requests) == 1:
@@ -535,7 +535,7 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
         return stream()
 
     async def execute(*args):
-        return {}, 'lookup result', {'type': 'builtin'}, 'builtin', False
+        return {}, 'lookup result', {'type': 'builtin'}, 'builtin'
 
     async def process_result(request, name, result, *args):
         files = [{'type': 'image', 'url': 'data:image/png;base64,abc'}] if vision is not None else []
@@ -548,22 +548,21 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
         index = max(index for index, message in enumerate(messages) if message.get('tool_calls'))
         return messages[index:]
 
-    async def compact(request, form_data, user, messages, *args, bypass_system_prompt=False):
+    async def split(messages, metadata):
+        recent = latest_tool_turn(messages)
+        return MessageSplit([messages[0]], None, messages[1 : -len(recent)], recent)
+
+    async def compact(request, form_data, user, split, metadata, model_id, models, *, bypass_system_prompt=False):
         assert bypass_system_prompt is True
+        assert model_id == 'kimi-k2.5'
         assert form_data['model'] == 'kimi-k2.5'
         assert form_data['tools'] == ctx['form_data']['tools']
-        assert (
-            latest_tool_turn(form_data['messages'])[0]['reasoning_content']
-            == latest_tool_turn(messages)[0]['reasoning_content']
-        )
-        compacted_inputs.append(copy.deepcopy(messages))
-        system_messages = [message for message in messages if message.get('role') == 'system']
-        # Keep the current tool pair; earlier rounds survive in the UI output.
-        recent = latest_tool_turn(messages)
+        assert latest_tool_turn(form_data['messages'])[0]['reasoning_content'] == split.messages[0]['reasoning_content']
+        compacted_inputs.append(copy.deepcopy(split.messages))
         return (
-            [*system_messages, {'role': 'user', 'content': 'checkpoint'}, *recent],
+            [*split.system_messages, {'role': 'user', 'content': 'checkpoint'}, *split.messages],
             'Earlier lookup completed.',
-            messages[1 : -len(recent)],
+            split.compacted,
         )
 
     monkeypatch.setattr(middleware, 'ENABLE_FUNCTIONS', False)
@@ -574,7 +573,8 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
     monkeypatch.setattr(middleware, 'process_tool_result', process_result)
     monkeypatch.setattr(middleware, 'store_tool_result_image', store_image)
     monkeypatch.setattr(middleware, 'terminal_event_handler', noop)
-    monkeypatch.setattr(middleware, 'compact_messages_for_request', compact)
+    monkeypatch.setattr(middleware, 'split_messages', split)
+    monkeypatch.setattr(middleware, 'compact_messages', compact)
     monkeypatch.setattr(middleware, 'clear_response_stream', noop)
     monkeypatch.setattr(middleware, 'publish_chat_finished_event', noop)
     monkeypatch.setattr(middleware, 'outlet_filter_handler', noop)
@@ -639,7 +639,7 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
         [110, None] if follow_up == 'limit' else [110, 220, None] if follow_up in {'empty', 'stream'} else [110, 220]
     )
     last_request = requests[-1]
-    assert last_request['tools'] == ([] if follow_up == 'limit' else ctx['form_data']['tools'])
+    assert last_request['tools'] == ctx['form_data']['tools']
     assert last_request['tool_choice'] == ('none' if follow_up == 'limit' else 'auto')
     assert last_request['messages'][0]['role'] == 'system'
     expected_system = 'base system\n[CONVERSATION SUMMARY]\nEarlier lookup completed.'

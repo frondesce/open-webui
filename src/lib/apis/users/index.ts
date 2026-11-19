@@ -1,4 +1,5 @@
 import { WEBUI_API_BASE_URL } from '$lib/constants';
+import { parseJsonResponse } from '$lib/apis/request';
 import { getUserPosition } from '$lib/utils';
 
 export const getUserGroups = async (token: string) => {
@@ -332,6 +333,23 @@ export const updateUserSettings = async (token: string, settings: object) => {
 
 	return res;
 };
+
+type PersonalBilling = { has_key: boolean; model_ids: string[] };
+
+export const getPersonalBilling = async (token: string) =>
+	fetch(`${WEBUI_API_BASE_URL}/users/user/personal-billing`, {
+		headers: { Authorization: `Bearer ${token}` }
+	}).then(parseJsonResponse<PersonalBilling>);
+
+export const updatePersonalBilling = async (token: string, modelIds: string[], key?: string) =>
+	fetch(`${WEBUI_API_BASE_URL}/users/user/personal-billing`, {
+		method: 'PUT',
+		headers: {
+			'Content-Type': 'application/json',
+			Authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify({ key, model_ids: modelIds })
+	}).then(parseJsonResponse<PersonalBilling>);
 
 export const getUserInfoById = async (token: string, userId: string) => {
 	let error = null;

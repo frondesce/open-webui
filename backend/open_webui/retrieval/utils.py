@@ -342,7 +342,7 @@ def query_doc(collection_name: str, query_embedding: list[float], k: int, user: 
     )
 
     if result:
-        log.info('query_doc:result %s %s', result.ids, result.metadatas)
+        log.debug('query_doc:result %s %s', result.ids, result.metadatas)
 
     return result
 
@@ -353,7 +353,7 @@ def get_doc(collection_name: str, user: UserModel = None):
         result = get_vector_db_client().get(collection_name=collection_name)
 
         if result:
-            log.info('query_doc:result %s %s', result.ids, result.metadatas)
+            log.debug('query_doc:result %s %s', result.ids, result.metadatas)
 
         return result
     except Exception as e:
@@ -603,7 +603,7 @@ async def query_doc_with_hybrid_search(
         'metadatas': [metadatas],
     }
 
-    log.info('query_doc_with_hybrid_search:result %s %s', result['metadatas'], result['distances'])
+    log.debug('query_doc_with_hybrid_search:result %s %s', result['metadatas'], result['distances'])
     return result
 
 

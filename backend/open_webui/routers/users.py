@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import io
 import logging
 import time
 from collections import Counter
@@ -10,11 +9,16 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response
 from open_webui.config import DEFAULT_USER_PERMISSIONS
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
-from open_webui.env import ENABLE_PROFILE_IMAGE_URL_FORWARDING, PROFILE_IMAGE_ALLOWED_MIME_TYPES, STATIC_DIR
+from open_webui.env import (
+    ENABLE_PROFILE_IMAGE_URL_FORWARDING,
+    PERSONAL_BILLING_BASE_URL,
+    PROFILE_IMAGE_ALLOWED_MIME_TYPES,
+    STATIC_DIR,
+)
 from open_webui.internal.db import get_async_session
 from open_webui.models.auths import ApiKey, Auths
 from open_webui.models.config import Config
@@ -49,6 +53,12 @@ from open_webui.utils.auth import (
     validate_password,
 )
 from open_webui.utils.chat_variables import ChatVariablesError, normalize_user_variables, validate_user_variables
+from open_webui.utils.personal_billing import (
+    get_personal_billing_key,
+    get_personal_billing_model_specs,
+    is_personal_billing_model_id,
+    is_personal_billing_target,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -130,7 +140,25 @@ async def get_all_users(
     user=Depends(get_admin_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    return await Users.get_users(db=db)
+    result = await Users.get_users(db=db)
+    users = result['users']
+    total = result['total']
+
+    # Look up by group: binding one IN parameter per user breaks past ~32k users
+    groups = await Groups.get_all_groups(db=db)
+    group_user_ids = await Groups.get_group_user_ids_by_ids([group.id for group in groups], db=db)
+
+    groups_by_user = {}
+    for group in groups:
+        for user_id in group_user_ids[group.id]:
+            groups_by_user.setdefault(user_id, []).append({'id': group.id, 'name': group.name})
+
+    return {
+        'users': [
+            UserInfoResponse(**{**user.model_dump(), 'groups': groups_by_user.get(user.id, [])}) for user in users
+        ],
+        'total': total,
+    }
 
 
 @router.get('/search', response_model=UserInfoListResponse)
@@ -259,12 +287,13 @@ class FeaturesPermissions(BaseModel):
     channels: bool = True
     encrypted_channels: bool = False
     folders: bool = True
-    direct_tool_servers: bool = False
 
     web_search: bool = True
     image_generation: bool = True
+    video_generation: bool = False
     code_interpreter: bool = True
     memories: bool = True
+    subagents: bool = True
     automations: bool = False
     calendar: bool = True
     webhooks: bool = False
@@ -428,7 +457,7 @@ async def update_default_user_permissions(request: Request, form_data: UserPermi
     from open_webui.socket.main import sio
 
     try:
-        await sio.emit('access:updated', {})
+        await sio.emit('events', {'data': {'type': 'access:updated'}})
     except Exception:
         log.exception('Unable to refresh default user permissions')
     await publish_event(
@@ -509,18 +538,6 @@ async def update_user_settings_by_session_user(
         ):
             ui_settings.pop('system', None)
 
-    if (
-        user.role != 'admin'
-        and ui_settings is not None
-        and 'toolServers' in ui_settings
-        and not await has_permission(
-            user.id,
-            'features.direct_tool_servers',
-            await Config.get('user.permissions'),
-        )
-    ):
-        ui_settings.pop('toolServers', None)
-
     ui_notifications = ui_settings.get('notifications') if isinstance(ui_settings, dict) else None
     if (
         user.role != 'admin'
@@ -600,6 +617,42 @@ async def update_user_status_by_session_user(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail=ERROR_MESSAGES.USER_NOT_FOUND,
     )
+
+
+class PersonalBillingForm(BaseModel):
+    key: str | None = None
+    model_ids: list[str]
+
+
+@router.get('/user/personal-billing')
+async def get_user_personal_billing(user=Depends(get_verified_user)):
+    if not is_personal_billing_target(PERSONAL_BILLING_BASE_URL):
+        raise HTTPException(status_code=404, detail='Personal billing is unavailable.')
+    return {'has_key': bool(get_personal_billing_key(user)), 'model_ids': list(get_personal_billing_model_specs(user))}
+
+
+@router.put('/user/personal-billing')
+async def update_user_personal_billing(
+    form_data: PersonalBillingForm,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if not is_personal_billing_target(PERSONAL_BILLING_BASE_URL):
+        raise HTTPException(status_code=404, detail='Personal billing is unavailable.')
+    key = form_data.key.strip() if form_data.key is not None else (get_personal_billing_key(user) or '')
+    if '\r' in key or '\n' in key:
+        raise HTTPException(status_code=400, detail='Invalid API key.')
+    model_ids = list(dict.fromkeys(model_id.strip() for model_id in form_data.model_ids if model_id.strip()))
+    if not all(is_personal_billing_model_id(model_id) for model_id in model_ids):
+        raise HTTPException(status_code=400, detail='Invalid personal model ID.')
+    updated = await Users.update_user_settings_by_id(
+        user.id,
+        {'personal_billing': {'url': PERSONAL_BILLING_BASE_URL, 'key': key, 'model_ids': model_ids}},
+        db=db,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail=ERROR_MESSAGES.USER_NOT_FOUND)
+    return {'has_key': bool(key), 'model_ids': model_ids}
 
 
 # Get User Info By Session User
@@ -843,14 +896,13 @@ async def get_user_profile_image_by_id(user_id: str, user=Depends(get_verified_u
                 try:
                     header, base64_data = user.profile_image_url.split(',', 1)
                     image_data = base64.b64decode(base64_data)
-                    image_buffer = io.BytesIO(image_data)
                     media_type = header.split(';')[0].lstrip('data:').lower()
 
                     if media_type not in PROFILE_IMAGE_ALLOWED_MIME_TYPES:
                         return FileResponse(f'{STATIC_DIR}/user.png')
 
-                    return StreamingResponse(
-                        image_buffer,
+                    return Response(
+                        content=image_data,
                         media_type=media_type,
                         headers={
                             'Content-Disposition': 'inline',

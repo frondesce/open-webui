@@ -15,6 +15,7 @@
 
 	import UpdatePassword from './Account/UpdatePassword.svelte';
 	import Mfa from './Account/Mfa.svelte';
+	import PersonalBilling from './Account/PersonalBilling.svelte';
 	import { generateInitialsImage } from '$lib/utils';
 	import { copyToClipboard } from '$lib/utils';
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
@@ -386,6 +387,10 @@
 		{/if}
 
 		<Mfa />
+
+		{#if $config?.features.enable_personal_billing}
+			<PersonalBilling />
+		{/if}
 
 		{#if canUseApiKeys({ user: $user, config: $config })}
 			<UserSettingSection title={$i18n.t('settings.personal.account.sections.apiKeys.title')}>

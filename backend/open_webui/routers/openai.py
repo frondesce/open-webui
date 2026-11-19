@@ -29,6 +29,7 @@ from open_webui.env import (
     ENABLE_FORWARD_USER_INFO_HEADERS,
     ENABLE_OPENAI_API_PASSTHROUGH,
     MODELS_CACHE_TTL,
+    PERSONAL_BILLING_BASE_URL,
     REDIS_KEY_PREFIX,
 )
 from open_webui.events import EVENTS, publish_event, publish_model_provider_request_failed
@@ -37,11 +38,12 @@ from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.models import Models
+from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.headers import get_headers_and_cookies, include_user_info_headers
+from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
 from open_webui.utils.model_ids import strip_provider_model_prefix
@@ -50,7 +52,11 @@ from open_webui.utils.payload import (
     apply_system_prompt_to_body,
 )
 from open_webui.utils.response import convert_responses_usage_to_chat_completions, get_responses_finish_reason
-from open_webui.utils.personal_billing import resolve_personal_billing_key
+from open_webui.utils.personal_billing import (
+    get_personal_billing_key,
+    get_personal_billing_models,
+    resolve_billing_connection,
+)
 from open_webui.utils.session_pool import (
     cleanup_response,
     get_client_timeout,
@@ -257,28 +263,65 @@ async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
 
 async def get_billable_openai_connection(idx: int, user: UserModel) -> tuple[str, str, dict]:
     url, key, api_config = await get_openai_connection(idx)
-    personal_key = await resolve_personal_billing_key(url, user)
-    if personal_key is None:
-        return url, key, api_config
+    key, api_config = await resolve_billing_connection(url, key, api_config, user)
+    return url, key, api_config
 
-    headers = api_config.get('headers')
-    return (
-        url,
-        personal_key,
-        {
-            **api_config,
-            'auth_type': 'bearer',
-            'headers': {
-                name: value
-                for name, value in (headers.items() if isinstance(headers, dict) else ())
-                if name.lower() not in {'authorization', 'api-key', 'x-api-key', 'x-goog-api-key', 'mj-api-secret'}
-            },
-        },
-    )
+
+@cached(ttl=MODELS_CACHE_TTL, key_builder=lambda _func, user: f'openai_tether_models_{user.id}')
+async def get_tether_models(user) -> dict[str, dict]:
+    """Models of the OpenAI-compatible connections the user added in Tether, listed through it."""
+
+    async def fetch(presence, item) -> list[dict]:
+        base_url = f'tether://{presence["connection_id"]}'
+        async with RelayClient(user.id, item['service'], timeout=10) as client:
+            async with client.get(f'{base_url}/models') as response:
+                if response.status >= 400:
+                    raise RuntimeError(f'HTTP {response.status}')
+                ids = [model['id'] for model in (await response.json()).get('data', []) if model.get('id')]
+        return [
+            {
+                'id': model_id,
+                'name': model_id,
+                'object': 'model',
+                'created': int(time.time()),
+                'owned_by': 'openai',
+                'connection_type': 'local',
+                'tags': [{'name': f'{presence["name"]} · {item["name"]}'}],
+                'owner_id': user.id,
+                'base_url': base_url,
+                'service': item['service'],
+            }
+            for model_id in ids
+        ]
+
+    sources = await get_tether_connections(user.id, 'openai')
+    results = await asyncio.gather(*(fetch(*source) for source in sources), return_exceptions=True)
+    models = {}
+    for (presence, item), result in zip(sources, results):
+        if isinstance(result, BaseException):
+            log.info('Could not list models from %s on %s: %s', item['name'], presence['name'], result)
+            continue
+        for model in result:
+            models.setdefault(model['id'], model)
+    return models
+
+
+async def get_tether_model(request: Request, user, model_id) -> dict | None:
+    """The user's own model with this id, unless a shared model already has it."""
+    if not user or not isinstance(model_id, str) or request.app.state.MODELS.get(model_id) is not None:
+        return None
+    return (await get_tether_models(user)).get(model_id)
+
+
+async def get_user_model(request: Request, user, model_id) -> dict | None:
+    if not isinstance(model_id, str):
+        return None
+    return get_personal_billing_models(user).get(model_id) or await get_tether_model(request, user, model_id)
 
 
 async def clear_models_cache(request: Request):
     await get_all_models.cache.clear()
+    await get_tether_models.cache.clear()
     redis = getattr(request.app.state, 'redis', None)
     if redis is not None:
         await redis.delete(BASE_MODELS_CACHE_KEY)
@@ -1425,11 +1468,17 @@ def convert_responses_result(response: dict) -> dict:
     }
 
 
-@router.post('/chat/completions')
+@router.post('/chat/completions', name='generate_chat_completion')
+async def generate_chat_completion_route(request: Request, form_data: dict, user=Depends(get_verified_user)):
+    return await generate_chat_completion(request, form_data, user)
+
+
 async def generate_chat_completion(
     request: Request,
     form_data: dict,
-    user=Depends(get_verified_user),
+    user,
+    *,
+    resolved_model: dict | None = None,
 ):
     if not await Config.get('openai.enable'):
         raise HTTPException(status_code=503, detail='OpenAI API is disabled')
@@ -1454,7 +1503,15 @@ async def generate_chat_completion(
     # keep the model the client asked for when reached from /api/chat/completions
     if not hasattr(request.state, 'model_id'):
         request.state.model_id = model_id
-    model_info = await Models.get_model_by_id(model_id)
+    # An internal caller may have already selected an administrator task model with this ID.
+    personal_model = None
+    if resolved_model is None and isinstance(model_id, str):
+        personal_model = get_personal_billing_models(user).get(model_id)
+    elif resolved_model and resolved_model.get('personal_billing_model') and resolved_model.get('owner_id') == user.id:
+        personal_model = resolved_model
+    model_info = None if personal_model else await Models.get_model_by_id(model_id)
+    # The user's own connection, reached through their Tether. Only they can resolve it.
+    tether_model = None if model_info or personal_model else await get_tether_model(request, user, model_id)
 
     # Check model info and override the payload
     if model_info:
@@ -1475,25 +1532,38 @@ async def generate_chat_completion(
                 payload = await apply_system_prompt_to_body(system, payload, metadata, user)
 
         await check_model_access(user, model_info, bypass_filter)
-    else:
+    elif tether_model is None and personal_model is None:
         await check_model_access(user, None, bypass_filter)
 
-    # Check if model is already in app state cache to avoid expensive get_all_models() call
-    models = request.app.state.OPENAI_MODELS
-    if not models or model_id not in models:
-        await get_all_models(request, user=user)
-        models = request.app.state.OPENAI_MODELS
-    model = models.get(model_id)
-
-    if model:
-        idx = model['urlIdx']
+    # `relay` is closed with the response; the shared pool session never is.
+    session = relay = None
+    if personal_model is not None:
+        key = get_personal_billing_key(user)
+        if not key:
+            raise HTTPException(403, 'Add your New API key in Settings → Account to use this service.')
+        model, url, api_config = personal_model, PERSONAL_BILLING_BASE_URL.strip().rstrip('/'), {}
+        payload['model'] = model['openai']['id']
+    elif tether_model is not None:
+        # Tether adds the key; the URL and key never reach this server.
+        model, url, key, api_config = tether_model, tether_model['base_url'], '', {}
+        session = relay = RelayClient(user.id, tether_model['service'])
     else:
-        raise HTTPException(
-            status_code=404,
-            detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
-        )
+        # Check if model is already in app state cache to avoid expensive get_all_models() call
+        models = request.app.state.OPENAI_MODELS
+        if not models or model_id not in models:
+            await get_all_models(request, user=user)
+            models = request.app.state.OPENAI_MODELS
+        model = models.get(model_id)
 
-    url, key, api_config = await get_billable_openai_connection(idx, user)
+        if model:
+            idx = model['urlIdx']
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
+            )
+
+        url, key, api_config = await get_billable_openai_connection(idx, user)
 
     prefix_id = api_config.get('prefix_id', None)
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
@@ -1603,7 +1673,7 @@ async def generate_chat_completion(
     response = None
 
     try:
-        session = await get_session()
+        session = session or await get_session()
 
         r = await session.request(
             method='POST',
@@ -1660,7 +1730,7 @@ async def generate_chat_completion(
 
             streaming = True
             return StreamingResponse(
-                stream_wrapper(r),
+                stream_wrapper(r, relay),
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
@@ -1702,7 +1772,7 @@ async def generate_chat_completion(
         )
     finally:
         if not streaming:
-            await cleanup_response(r)
+            await cleanup_response(r, relay)
 
 
 async def embeddings(request: Request, form_data: dict, user):
