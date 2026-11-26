@@ -251,6 +251,7 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
 def test_image_video_and_rag_requests_use_personal_key(monkeypatch):
     async def check():
         connection = {
+            'id': 'media',
             'type': 'openai',
             'url': GATEWAY,
             'key': 'shared-media',

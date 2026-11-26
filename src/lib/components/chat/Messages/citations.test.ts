@@ -1,6 +1,31 @@
 import { describe, expect, it } from 'vitest';
 
-import { getCitationUrl, normalizeCitationSource } from './citations';
+import { getCitationUrl, normalizeCitationSource } from '$lib/utils/citationSource';
+import { getCitations } from '$lib/utils/citations';
+
+describe('getCitations', () => {
+	it('keeps saved citation numbers and normalizes linked source titles', () => {
+		const namedUrl = 'https://example.com/named';
+		const unnamedUrl = 'https://news.example.org/unnamed';
+		const citations = getCitations([
+			{
+				document: ['excerpt', 'another excerpt'],
+				metadata: [
+					{ source: namedUrl, name: 'Example Title' },
+					{ source: unnamedUrl, name: '2' }
+				],
+				citation_ids: [3, 8]
+			}
+		]);
+
+		expect(
+			citations.map((citation) => [citation.number, citation.title, getCitationUrl(citation)])
+		).toEqual([
+			[3, 'Example Title', namedUrl],
+			[8, 'news.example.org', unnamedUrl]
+		]);
+	});
+});
 
 describe('normalizeCitationSource', () => {
 	it('keeps metadata.name as the display name when metadata.source is a URL', () => {

@@ -259,6 +259,8 @@ def test_should_preserve_reasoning_content_from_model_capability():
 def test_get_reasoning_format_selects_provider_safe_replay_format():
     assert get_reasoning_format({'provider': 'ollama'}, 'deepseek-v4') == 'think_tags'
     assert get_reasoning_format({'provider': 'llama.cpp'}, 'kimi-k2.5') == 'reasoning_content'
+    assert get_reasoning_format({'provider': 'vllm'}, 'deepseek-v4') == 'reasoning'
+    assert get_reasoning_format({'provider': 'openrouter'}, 'kimi-k2.5') == 'reasoning'
     assert get_reasoning_format({}, 'deepseek-v4') == 'reasoning_content'
     assert get_reasoning_format({}, 'deepseek-v5') == 'reasoning_content'
     assert get_reasoning_format({}, 'mimo-v2.5') == 'reasoning_content'
@@ -572,7 +574,7 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
     monkeypatch.setattr(middleware, 'execute_tool_call', execute)
     monkeypatch.setattr(middleware, 'process_tool_result', process_result)
     monkeypatch.setattr(middleware, 'store_tool_result_image', store_image)
-    monkeypatch.setattr(middleware, 'terminal_event_handler', noop)
+    monkeypatch.setattr(middleware, 'machine_event_handler', noop)
     monkeypatch.setattr(middleware, 'split_messages', split)
     monkeypatch.setattr(middleware, 'compact_messages', compact)
     monkeypatch.setattr(middleware, 'clear_response_stream', noop)
@@ -641,11 +643,12 @@ def test_tool_loop_compaction_finishes_without_forced_synthesis(monkeypatch, fol
     last_request = requests[-1]
     assert last_request['tools'] == ctx['form_data']['tools']
     assert last_request['tool_choice'] == ('none' if follow_up == 'limit' else 'auto')
-    assert last_request['messages'][0]['role'] == 'system'
-    expected_system = 'base system\n[CONVERSATION SUMMARY]\nEarlier lookup completed.'
+    assert last_request['messages'][0] == {
+        'role': 'system',
+        'content': 'base system\n[CONVERSATION SUMMARY]\nEarlier lookup completed.',
+    }
     if follow_up == 'limit':
-        expected_system += '\n' + FINAL_ANSWER_PROMPT
-    assert last_request['messages'][0]['content'] == expected_system
+        assert last_request['messages'][-1] == {'role': 'user', 'content': FINAL_ANSWER_PROMPT}
     assert all('contextSummary' not in message and 'usage' not in message for message in last_request['messages'])
     assert any('Earlier lookup completed.' in str(message['content']) for message in last_request['messages'])
     assert not any('old history to compact' in str(message['content']) for message in last_request['messages'])
