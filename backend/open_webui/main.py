@@ -1727,22 +1727,31 @@ async def chat_completion(
         error_detail = None
         try:
             try:
-                target = (
-                    model_info if form_data['model'] == model_id else await Models.get_model_by_id(form_data['model'])
-                )
+                target_id = form_data['model']
+                secondary = metadata['model_id'] != model_id
+                if secondary and (personal_model := get_personal_billing_models(user).get(target_id)):
+                    model = personal_model
+                    target = None
+                else:
+                    target = model_info if target_id == model_id else await Models.get_model_by_id(target_id)
                 target_params = target.params.model_dump() if target else {}
                 controls = target_params.get('model_controls', {})
                 if model.get('agent'):
                     controls = model.get('info', {}).get('params', {}).get('model_controls', {})
-                secondary = metadata['model_id'] != model_id
-                params = apply_model_controls(
-                    copy.deepcopy(request_params if secondary else (form_data.get('params') or {})),
-                    controls,
-                    model_controls.get(form_data['model'], {}),
-                )
+                model_options = model_controls.get(target_id, {})
                 if secondary:
-                    params = merge_chat_model_params(default_model_params, target_params, params, model)
-                form_data['params'] = params
+                    form_data['params'] = merge_chat_model_params(
+                        default_model_params,
+                        target_params,
+                        request_params,
+                        model,
+                        controls=controls,
+                        model_options=model_options,
+                    )
+                else:
+                    form_data['params'] = apply_model_controls(
+                        copy.deepcopy(form_data.get('params') or {}), controls, model_options
+                    )
                 ctx = None
                 if is_new_chat:
                     await initialize_machine_directory(

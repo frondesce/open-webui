@@ -1,12 +1,15 @@
+import json
 import sys
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from open_webui.utils.payload import (
     append_tools_to_payload,
+    apply_model_controls,
     apply_model_params_to_body_ollama,
     apply_model_params_to_body_openai,
     apply_params_to_form_data,
@@ -150,6 +153,66 @@ def test_secondary_openai_model_default_normalization_and_precedence(request_par
     payload = apply_model_params_to_body_openai(model_params, payload)
 
     assert payload == {'temperature': temperature, 'stop': ['\nEND']}
+
+
+@pytest.mark.parametrize('encode_preset', [False, True])
+@pytest.mark.parametrize('encode_option', [False, True])
+def test_model_control_merges_nested_model_params_in_both_chat_paths(encode_preset, encode_option):
+    extra_body = {'thinking': {'type': 'enabled', 'budget_tokens': 1024}, 'keep_me': True}
+    model_params = {'custom_params': {'extra_body': json.dumps(extra_body) if encode_preset else extra_body}}
+    override = {'thinking': {'budget_tokens': 16000}, 'effort': 'high'}
+    option = {'extra_body': json.dumps(override) if encode_option else override}
+    controls = {'effort': {'options': {'high': {'params': option}}}}
+    picks = {'effort': 'high'}
+    model = {'owned_by': 'openai'}
+
+    primary = apply_model_controls(dict(model_params), controls, picks)
+    secondary = merge_chat_model_params({}, model_params, {}, model, controls=controls, model_options=picks)
+
+    for params in (primary, secondary):
+        payload = apply_params_to_form_data({'params': params}, model)
+        payload = apply_model_params_to_body_openai(model_params, payload)
+        assert payload['extra_body'] == {
+            'thinking': {'type': 'enabled', 'budget_tokens': 16000},
+            'keep_me': True,
+            'effort': 'high',
+        }
+    assert extra_body['thinking']['budget_tokens'] == 1024
+
+
+def test_model_controls_apply_in_order_to_the_effective_preset():
+    model_params = {'custom_params': {'extra_body': {'thinking': {'type': 'enabled'}}}}
+    controls = {
+        'clear': {'default': 'clear', 'options': {'clear': {'params': {'extra_body': 'null'}}}},
+        'effort': {'default': 'high', 'options': {'high': {'params': {'extra_body': '{"effort":"high"}'}}}},
+    }
+    model = {'owned_by': 'openai'}
+
+    primary = apply_model_controls(dict(model_params), controls, {})
+    secondary = merge_chat_model_params({}, model_params, {}, model, controls=controls)
+
+    for params in (primary, secondary):
+        assert apply_params_to_form_data({'params': params}, model) == {'extra_body': {'effort': 'high'}}
+
+
+def test_secondary_model_controls_reject_explicit_null_options():
+    with pytest.raises(HTTPException, match='Model control options must be an object.') as exc:
+        merge_chat_model_params({}, {}, {}, {'owned_by': 'openai'}, controls={}, model_options=None)
+    assert exc.value.status_code == 400
+
+
+def test_model_controls_replace_single_tool_objects():
+    model_params = {'custom_params': {'tools': '{"type":"web_search","max_uses":5}'}}
+    controls = {'search': {'default': 'x', 'options': {'x': {'params': {'tools': {'type': 'x_search'}}}}}}
+    model = {'owned_by': 'openai'}
+
+    primary = apply_model_controls(dict(model_params), controls, {})
+    secondary = merge_chat_model_params({}, model_params, {}, model, controls=controls)
+
+    for params in (primary, secondary):
+        assert apply_params_to_form_data({'params': params}, model)['__provider_native_tools__'] == [
+            {'type': 'x_search'}
+        ]
 
 
 @pytest.mark.parametrize(('request_params', 'num_predict'), [({}, 100), ({'num_predict': 42}, 42)])

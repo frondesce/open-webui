@@ -2,7 +2,8 @@ import copy
 import json
 import logging
 from copy import deepcopy
-from typing import Any, Callable, Optional
+from types import EllipsisType
+from typing import Any, Callable, Iterator, Optional
 
 from fastapi import HTTPException
 
@@ -21,8 +22,7 @@ log = logging.getLogger(__name__)
 NON_VISION_IMAGE_OMITTED_MESSAGE = '[Image omitted because the selected model does not support vision.]'
 
 
-def apply_model_controls(params: dict, controls: dict, model_options: dict) -> dict:
-    """Expand approved choices into ordinary Custom Params before normal request processing."""
+def _selected_model_control_params(controls: dict, model_options: dict | None) -> Iterator[dict]:
     if not isinstance(model_options, dict):
         raise HTTPException(400, 'Model control options must be an object.')
     for key, choice in model_options.items():
@@ -32,9 +32,22 @@ def apply_model_controls(params: dict, controls: dict, model_options: dict) -> d
     for key, control in controls.items():
         choice = model_options.get(key, control.get('default'))
         if choice is not None:
-            params['custom_params'] = deep_update(
-                deepcopy(params.get('custom_params') or {}), deepcopy(control['options'][choice]['params'])
-            )
+            yield control['options'][choice]['params']
+
+
+def apply_model_controls(params: dict, controls: dict, model_options: dict) -> dict:
+    """Expand approved choices into ordinary Custom Params before normal request processing."""
+    for option_params in _selected_model_control_params(controls, model_options):
+        custom_params = deepcopy(params.get('custom_params') or {})
+        for param, value in option_params.items():
+            parsed_value = _parse_json_param_value(value)
+            if param != 'tools' and isinstance(parsed_value, dict):
+                previous = _parse_json_param_value(custom_params.get(param))
+                if isinstance(previous, dict):
+                    custom_params[param] = deep_update(previous, deepcopy(parsed_value))
+                    continue
+            custom_params[param] = deepcopy(value)
+        params['custom_params'] = custom_params
     return params
 
 
@@ -414,7 +427,15 @@ def apply_model_params_to_body_ollama(params: dict, form_data: dict) -> dict:
     return form_data
 
 
-def merge_chat_model_params(default_params: dict, model_params: dict, request_params: dict, model: dict) -> dict:
+def merge_chat_model_params(
+    default_params: dict,
+    model_params: dict,
+    request_params: dict,
+    model: dict,
+    *,
+    controls: dict | None = None,
+    model_options: dict | None | EllipsisType = ...,
+) -> dict:
     """Resolve parameter precedence for a secondary chat reply before middleware runs."""
     is_ollama = model.get('owned_by') == 'ollama'
     layers = []
@@ -424,10 +445,25 @@ def merge_chat_model_params(default_params: dict, model_params: dict, request_pa
         if 'tools' in custom_params:
             layer.pop('tools', None)
         layer = deep_update(layer, {key: _parse_json_param_value(value) for key, value in custom_params.items()})
-        layers.append(_normalize_ollama_param_names(layer) if is_ollama else layer)
+        layers.append(layer)
 
     global_defaults, model_defaults, overrides = layers
-    defaults = {key: value for key, value in {**global_defaults, **model_defaults}.items() if key not in overrides}
+    if is_ollama:
+        _normalize_ollama_param_names(global_defaults)
+        _normalize_ollama_param_names(model_defaults)
+    defaults = {**global_defaults, **model_defaults}
+
+    for option_params in _selected_model_control_params(controls or {}, {} if model_options is ... else model_options):
+        for key, value in option_params.items():
+            value = _parse_json_param_value(deepcopy(value))
+            previous = overrides.get(key, defaults.get(key))
+            if key != 'tools' and isinstance(previous, dict) and isinstance(value, dict):
+                value = deep_update(deepcopy(previous), value)
+            overrides[key] = value
+
+    if is_ollama:
+        _normalize_ollama_param_names(overrides)
+    defaults = {key: value for key, value in defaults.items() if key not in overrides}
     if is_ollama:
         defaults, tools = pop_tools_from_params(defaults)
         normalized = apply_model_params_to_body_ollama(defaults, {})

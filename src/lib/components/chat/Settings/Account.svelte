@@ -35,12 +35,14 @@
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
 	import UserSettingSection from './UserSettingSection.svelte';
 
-	const i18n = getContext('i18n');
+	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
 	export let saveHandler: () => void | Promise<void>;
 
 	let personalBilling: PersonalBilling | undefined;
 	let saving = false;
+	let profileFields: HTMLFieldSetElement;
+	let savedProfile: ReturnType<typeof getProfilePayload> | undefined;
 
 	let profileImageUrl = '';
 	let name = '';
@@ -141,60 +143,78 @@
 		return variables;
 	};
 
-	const submitHandler = async () => {
-		let variablesToSave: Record<string, string> | undefined;
-		const saved = savedVariables;
+	const getProfilePayload = () => ({
+		name,
+		profile_image_url: profileImageUrl,
+		bio: bio || null,
+		gender: gender || null,
+		date_of_birth: dateOfBirth || null
+	});
+
+	const saveProfile = async (token: string) => {
+		const saved = savedProfile;
+		if (!saved) return;
+
+		const invalidField = profileFields.querySelector<HTMLInputElement>('input:invalid');
+		if (invalidField) {
+			invalidField.reportValidity();
+			return false;
+		}
+		const profile = getProfilePayload();
+		if (
+			Object.entries(profile).every(([key, value]) => value === saved[key as keyof typeof saved])
+		) {
+			return;
+		}
+
 		try {
+			const submittedImage = profileImageUrl;
 			if (
-				saved &&
-				(variableRows.length !== Object.keys(saved).length ||
-					variableRows.some(({ key, value }) => value !== saved[key]))
+				profile.name !== saved.name &&
+				(!submittedImage || submittedImage === generateInitialsImage(saved.name))
 			) {
-				variablesToSave = getVariablesPayload();
+				profile.profile_image_url = generateInitialsImage(profile.name);
 			}
+
+			const updatedUser = await updateUserProfile(token, profile);
+			if (!updatedUser) throw $i18n.t('Failed to save settings');
+
+			const confirmed = {
+				...profile,
+				name: updatedUser.name,
+				profile_image_url: updatedUser.profile_image_url
+			};
+			savedProfile = confirmed;
+			if (profileImageUrl === submittedImage) profileImageUrl = confirmed.profile_image_url;
+			user.update((current) =>
+				current && current.id === updatedUser.id ? { ...current, ...confirmed } : current
+			);
+			return true;
 		} catch (error) {
 			toast.error(`${error}`);
 			return false;
 		}
+	};
 
-		if (name !== $user?.name) {
-			if (profileImageUrl === generateInitialsImage($user?.name) || profileImageUrl === '') {
-				profileImageUrl = generateInitialsImage(name);
-			}
+	const saveVariables = async (token: string) => {
+		const saved = savedVariables;
+		if (
+			!saved ||
+			(variableRows.length === Object.keys(saved).length &&
+				variableRows.every(({ key, value }) => value === saved[key]))
+		) {
+			return;
 		}
 
-		const updatedUser = await updateUserProfile(localStorage.token, {
-			name: name,
-			profile_image_url: profileImageUrl,
-			bio: bio ? bio : null,
-			gender: gender ? gender : null,
-			date_of_birth: dateOfBirth ? dateOfBirth : null
-		}).catch((error) => {
-			toast.error(`${error}`);
-		});
-
-		if (variablesToSave) {
-			const variablesRes = await updateUserVariables(localStorage.token, variablesToSave).catch(
-				(error) => {
-					toast.error(`${error}`);
-					return null;
-				}
-			);
-			if (!variablesRes) return false;
-			setVariableRows(variablesRes.variables ?? {});
-		}
-
-		if (updatedUser) {
-			// Get Session User Info
-			const sessionUser = await getSessionUser(localStorage.token).catch((error) => {
-				toast.error(`${error}`);
-				return null;
-			});
-
-			await user.set(sessionUser);
+		try {
+			const updated = await updateUserVariables(token, getVariablesPayload());
+			if (!updated) throw $i18n.t('Failed to save settings');
+			setVariableRows(updated.variables ?? {});
 			return true;
+		} catch (error) {
+			toast.error(`${error}`);
+			return false;
 		}
-		return false;
 	};
 
 	const createAPIKeyHandler = async () => {
@@ -233,6 +253,7 @@
 			_gender = ['', 'male', 'female'].includes(gender) ? gender : 'custom';
 
 			dateOfBirth = user?.date_of_birth ?? '';
+			savedProfile = getProfilePayload();
 		}
 
 		const userVariables = await getUserVariables(localStorage.token).catch((error) => {
@@ -258,14 +279,19 @@
 <form
 	id="tab-account"
 	class="flex h-full flex-col text-sm"
+	novalidate
 	on:submit|self|preventDefault={async () => {
 		if (saving) return;
 
 		const billing = personalBilling;
+		const token = localStorage.token;
 		saving = true;
 		try {
-			const saved = await submitHandler();
-			if (saved && (await billing?.saveChanges()) !== false) {
+			const profileSaved = await saveProfile(token);
+			const variablesSaved = await saveVariables(token);
+			const billingSaved = await billing?.saveChanges(token);
+			const results = [profileSaved, variablesSaved, billingSaved];
+			if (results.includes(true) && !results.includes(false)) {
 				await saveHandler();
 			}
 		} finally {
@@ -279,89 +305,95 @@
 		</h2>
 
 		<UserSettingSection title={$i18n.t('settings.personal.account.sections.profile.title')} first>
-			<UserProfileImage
-				bind:profileImageUrl
-				user={$user}
-				variant="account"
-				displayName={$user?.name}
-			/>
-
-			<UserSettingField
-				label={$i18n.t('settings.personal.account.name.label')}
-				description={$i18n.t('settings.personal.account.name.description')}
+			<fieldset
+				bind:this={profileFields}
+				disabled={!savedProfile}
+				class="flex min-w-0 flex-col gap-2.5 disabled:opacity-60"
 			>
-				<input
-					class={inputClass}
-					type="text"
-					bind:value={name}
-					aria-label={$i18n.t('settings.personal.account.name.label')}
-					required
-					placeholder={$i18n.t('Enter your name')}
+				<UserProfileImage
+					bind:profileImageUrl
+					user={$user}
+					variant="account"
+					displayName={$user?.name}
 				/>
-			</UserSettingField>
 
-			<UserSettingField
-				label={$i18n.t('settings.personal.account.bio.label')}
-				description={$i18n.t('settings.personal.account.bio.description')}
-			>
-				<Textarea
-					className={textareaClass}
-					minSize={60}
-					bind:value={bio}
-					ariaLabel={$i18n.t('settings.personal.account.bio.label')}
-					placeholder={$i18n.t('Share your background and interests')}
-				/>
-			</UserSettingField>
-
-			<UserSettingField
-				label={$i18n.t('settings.personal.account.gender.label')}
-				description={$i18n.t('settings.personal.account.gender.description')}
-			>
-				<SettingsSelect
-					bind:value={_gender}
-					className="w-full"
-					ariaLabel={$i18n.t('settings.personal.account.gender.label')}
-					on:change={() => {
-						console.log(_gender);
-
-						if (_gender === 'custom') {
-							// Handle custom gender input
-							gender = '';
-						} else {
-							gender = _gender;
-						}
-					}}
+				<UserSettingField
+					label={$i18n.t('settings.personal.account.name.label')}
+					description={$i18n.t('settings.personal.account.name.description')}
 				>
-					<option value="" selected>{$i18n.t('Prefer not to say')}</option>
-					<option value="male">{$i18n.t('Male')}</option>
-					<option value="female">{$i18n.t('Female')}</option>
-					<option value="custom">{$i18n.t('Custom')}</option>
-				</SettingsSelect>
-
-				{#if _gender === 'custom'}
 					<input
-						class="mt-1 {inputClass}"
+						class={inputClass}
 						type="text"
+						bind:value={name}
+						aria-label={$i18n.t('settings.personal.account.name.label')}
 						required
-						aria-label={$i18n.t('Custom Gender')}
-						placeholder={$i18n.t('Enter your gender')}
-						bind:value={gender}
+						placeholder={$i18n.t('Enter your name')}
 					/>
-				{/if}
-			</UserSettingField>
+				</UserSettingField>
 
-			<UserSettingField
-				label={$i18n.t('settings.personal.account.birthDate.label')}
-				description={$i18n.t('settings.personal.account.birthDate.description')}
-			>
-				<input
-					class="{inputClass} dark:scheme-dark"
-					type="date"
-					max={new Date().toISOString().slice(0, 10)}
-					aria-label={$i18n.t('settings.personal.account.birthDate.label')}
-					bind:value={dateOfBirth}
-				/>
-			</UserSettingField>
+				<UserSettingField
+					label={$i18n.t('settings.personal.account.bio.label')}
+					description={$i18n.t('settings.personal.account.bio.description')}
+				>
+					<Textarea
+						className={textareaClass}
+						minSize={60}
+						bind:value={bio}
+						ariaLabel={$i18n.t('settings.personal.account.bio.label')}
+						placeholder={$i18n.t('Share your background and interests')}
+					/>
+				</UserSettingField>
+
+				<UserSettingField
+					label={$i18n.t('settings.personal.account.gender.label')}
+					description={$i18n.t('settings.personal.account.gender.description')}
+				>
+					<SettingsSelect
+						bind:value={_gender}
+						className="w-full"
+						ariaLabel={$i18n.t('settings.personal.account.gender.label')}
+						on:change={() => {
+							console.log(_gender);
+
+							if (_gender === 'custom') {
+								// Handle custom gender input
+								gender = '';
+							} else {
+								gender = _gender;
+							}
+						}}
+					>
+						<option value="" selected>{$i18n.t('Prefer not to say')}</option>
+						<option value="male">{$i18n.t('Male')}</option>
+						<option value="female">{$i18n.t('Female')}</option>
+						<option value="custom">{$i18n.t('Custom')}</option>
+					</SettingsSelect>
+
+					{#if _gender === 'custom'}
+						<input
+							class="mt-1 {inputClass}"
+							type="text"
+							required
+							aria-label={$i18n.t('Custom Gender')}
+							placeholder={$i18n.t('Enter your gender')}
+							bind:value={gender}
+						/>
+					{/if}
+				</UserSettingField>
+
+				<UserSettingField
+					label={$i18n.t('settings.personal.account.birthDate.label')}
+					description={$i18n.t('settings.personal.account.birthDate.description')}
+				>
+					<input
+						class="{inputClass} dark:scheme-dark"
+						type="date"
+						max={new Date().toISOString().slice(0, 10)}
+						aria-label={$i18n.t('settings.personal.account.birthDate.label')}
+						bind:value={dateOfBirth}
+					/>
+				</UserSettingField>
+			</fieldset>
 		</UserSettingSection>
 
 		<section class="mt-4 w-full">

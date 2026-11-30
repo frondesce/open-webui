@@ -50,7 +50,8 @@ REASONING_CONTENT_MODEL_VERSION_PATTERNS = [
 def deep_update(d, u):
     for k, v in u.items():
         if isinstance(v, collections.abc.Mapping):
-            d[k] = deep_update(d.get(k, {}), v)
+            current = d.get(k)
+            d[k] = deep_update(current if isinstance(current, collections.abc.Mapping) else {}, v)
         else:
             d[k] = v
     return d

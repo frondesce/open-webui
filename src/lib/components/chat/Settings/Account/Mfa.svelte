@@ -91,6 +91,9 @@
 								bind:value={code}
 								maxlength={recovery ? 128 : 6}
 								inputmode={recovery ? 'text' : 'numeric'}
+								on:keydown={(event) => {
+									if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
+								}}
 							/></label
 						>
 						<label class="flex items-center gap-2 text-[0.6875rem] text-base-500"

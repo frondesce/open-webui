@@ -41,12 +41,12 @@
 		}
 	});
 
-	export async function saveChanges() {
+	export async function saveChanges(token: string) {
 		const value = removeKey ? '' : key.trim() || undefined;
-		if (!loaded || (value === undefined && modelIds === savedModelIds)) return true;
+		if (!loaded || (value === undefined && modelIds === savedModelIds)) return;
 
 		try {
-			load(await updatePersonalBilling(localStorage.token, modelIds.split('\n'), value));
+			load(await updatePersonalBilling(token, modelIds.split('\n'), value));
 			key = '';
 			removeKey = false;
 		} catch (error) {
@@ -55,7 +55,7 @@
 		}
 
 		const refresh = ++latestModelRefresh;
-		void getModels(localStorage.token)
+		void getModels(token)
 			.then((list) => {
 				if (refresh === latestModelRefresh) models.set(list);
 			})
