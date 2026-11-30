@@ -1,3 +1,7 @@
+<script context="module" lang="ts">
+	let latestModelRefresh = 0;
+</script>
+
 <script lang="ts">
 	import { getContext, onMount } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -12,11 +16,13 @@
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 	const actionClass =
-		'text-xs text-gray-500 transition-colors hover:text-gray-900 disabled:opacity-50 dark:hover:text-white';
+		'shrink-0 rounded-lg px-2 py-1 text-xs text-base-600 transition-colors hover:bg-base-100 disabled:opacity-50 dark:text-base-400 dark:hover:bg-base-800';
+
+	export let saving = false;
 
 	let key = '';
 	let hasKey = false;
-	let busy = true;
+	let removeKey = false;
 	let loaded = false;
 	let modelIds = '';
 	let savedModelIds = '';
@@ -32,42 +38,70 @@
 			loaded = true;
 		} catch (error) {
 			toast.error(getErrorMessage(error));
-		} finally {
-			busy = false;
 		}
 	});
 
-	const save = async (value?: string) => {
-		busy = true;
+	export async function saveChanges() {
+		const value = removeKey ? '' : key.trim() || undefined;
+		if (!loaded || (value === undefined && modelIds === savedModelIds)) return true;
+
 		try {
 			load(await updatePersonalBilling(localStorage.token, modelIds.split('\n'), value));
 			key = '';
-			toast.success($i18n.t('Saved'));
-			void getModels(localStorage.token)
-				.then(models.set)
-				.catch((error) => {
-					toast.error(getErrorMessage(error));
-				});
+			removeKey = false;
 		} catch (error) {
 			toast.error(getErrorMessage(error));
-		} finally {
-			busy = false;
+			return false;
 		}
-	};
+
+		const refresh = ++latestModelRefresh;
+		void getModels(localStorage.token)
+			.then((list) => {
+				if (refresh === latestModelRefresh) models.set(list);
+			})
+			.catch((error) => {
+				if (refresh === latestModelRefresh) toast.error(getErrorMessage(error));
+			});
+		return true;
+	}
 </script>
 
 <UserSettingSection title={$i18n.t('Personal billing')}>
-	<UserSettingField label={$i18n.t('New API key')} forId="personal-billing-key">
-		<SensitiveInput
-			id="personal-billing-key"
-			bind:value={key}
-			type="password"
-			variant="settings"
-			required={false}
-			readOnly={busy || !loaded}
-			screenReader={false}
-			placeholder={hasKey ? $i18n.t('API key configured') : $i18n.t('New API key')}
-		/>
+	<UserSettingField
+		label={$i18n.t('New API key')}
+		forId={removeKey ? '' : 'personal-billing-key'}
+		description={removeKey
+			? $i18n.t(
+					'New API requests will use the administrator key if your account has permission. Otherwise, add a new key to use the service.'
+				)
+			: ''}
+	>
+		<div class="flex items-center gap-2">
+			{#if removeKey}
+				<div class="flex-1 text-xs text-base-700 dark:text-base-300" role="status">
+					{$i18n.t('API key will be removed when you save.')}
+				</div>
+			{:else}
+				<SensitiveInput
+					id="personal-billing-key"
+					bind:value={key}
+					type="password"
+					variant="settings"
+					readOnly={saving || !loaded}
+					screenReader={false}
+					placeholder={hasKey ? $i18n.t('API key configured') : $i18n.t('New API key')}
+				/>
+			{/if}
+			{#if hasKey}
+				<button
+					type="button"
+					class={actionClass}
+					disabled={saving}
+					on:click={() => (removeKey = !removeKey)}
+					>{removeKey ? $i18n.t('Undo') : $i18n.t('Remove API key')}</button
+				>
+			{/if}
+		</div>
 	</UserSettingField>
 	<UserSettingField
 		label={$i18n.t('Model IDs')}
@@ -79,23 +113,10 @@
 		<Textarea
 			id="personal-billing-models"
 			bind:value={modelIds}
-			disabled={busy || !loaded}
+			disabled={saving || !loaded}
 			rows={2}
 			spellcheck={false}
 			className="w-full resize-y rounded-lg border border-gray-100/50 bg-gray-50/40 px-2 py-1.5 text-xs text-gray-700 outline-hidden dark:border-white/[0.04] dark:bg-white/[0.03] dark:text-gray-300"
 		/>
 	</UserSettingField>
-	<div class="flex justify-end gap-3">
-		{#if hasKey}
-			<button type="button" class={actionClass} disabled={busy} on:click={() => save('')}
-				>{$i18n.t('Remove API key')}</button
-			>
-		{/if}
-		<button
-			type="button"
-			class={actionClass}
-			disabled={busy || !loaded || (!key.trim() && modelIds === savedModelIds)}
-			on:click={() => save(key.trim() || undefined)}>{$i18n.t('Save')}</button
-		>
-	</div>
 </UserSettingSection>

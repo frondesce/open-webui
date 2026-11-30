@@ -39,6 +39,9 @@
 
 	export let saveHandler: () => void | Promise<void>;
 
+	let personalBilling: PersonalBilling | undefined;
+	let saving = false;
+
 	let profileImageUrl = '';
 	let name = '';
 	let bio = '';
@@ -56,6 +59,7 @@
 	let showAPIKeyMenu = false;
 	let showDeleteAPIKeyConfirm = false;
 	let variableRows: { key: string; value: string }[] = [];
+	let savedVariables: Record<string, string> | undefined;
 	let variableModalOpen = false;
 	let variableFormIndex: number | null = null;
 	let variableFormKey = '';
@@ -72,7 +76,8 @@
 	const variableRowClass = 'flex w-full items-center gap-1.5';
 	const variableKeyRegex = /^[a-z][a-z0-9_]*$/;
 
-	const setVariableRows = (variables = {}) => {
+	const setVariableRows = (variables: Record<string, string>) => {
+		savedVariables = variables;
 		variableRows = Object.entries(variables).map(([key, value]) => ({
 			key,
 			value: String(value ?? '')
@@ -137,9 +142,16 @@
 	};
 
 	const submitHandler = async () => {
-		let variables: Record<string, string>;
+		let variablesToSave: Record<string, string> | undefined;
+		const saved = savedVariables;
 		try {
-			variables = getVariablesPayload();
+			if (
+				saved &&
+				(variableRows.length !== Object.keys(saved).length ||
+					variableRows.some(({ key, value }) => value !== saved[key]))
+			) {
+				variablesToSave = getVariablesPayload();
+			}
 		} catch (error) {
 			toast.error(`${error}`);
 			return false;
@@ -161,13 +173,18 @@
 			toast.error(`${error}`);
 		});
 
-		const variablesRes = await updateUserVariables(localStorage.token, variables).catch((error) => {
-			toast.error(`${error}`);
-			return null;
-		});
-
-		if (updatedUser && variablesRes) {
+		if (variablesToSave) {
+			const variablesRes = await updateUserVariables(localStorage.token, variablesToSave).catch(
+				(error) => {
+					toast.error(`${error}`);
+					return null;
+				}
+			);
+			if (!variablesRes) return false;
 			setVariableRows(variablesRes.variables ?? {});
+		}
+
+		if (updatedUser) {
 			// Get Session User Info
 			const sessionUser = await getSessionUser(localStorage.token).catch((error) => {
 				toast.error(`${error}`);
@@ -222,7 +239,7 @@
 			toast.error(`${error}`);
 			return null;
 		});
-		setVariableRows(userVariables?.variables ?? {});
+		if (userVariables?.variables) setVariableRows(userVariables.variables);
 
 		// Only fetch API key if the feature is enabled and user has permission
 		if (
@@ -241,11 +258,18 @@
 <form
 	id="tab-account"
 	class="flex h-full flex-col text-sm"
-	on:submit|preventDefault={async () => {
-		const res = await submitHandler();
+	on:submit|self|preventDefault={async () => {
+		if (saving) return;
 
-		if (res) {
-			saveHandler();
+		const billing = personalBilling;
+		saving = true;
+		try {
+			const saved = await submitHandler();
+			if (saved && (await billing?.saveChanges()) !== false) {
+				await saveHandler();
+			}
+		} finally {
+			saving = false;
 		}
 	}}
 >
@@ -348,7 +372,12 @@
 					{$i18n.t('User Variables')}
 					<span class="text-base-400 dark:text-base-600">{variableRows.length}</span>
 				</div>
-				<button class={actionButtonClass} type="button" on:click={() => openVariableModal()}>
+				<button
+					class="{actionButtonClass} disabled:opacity-50"
+					type="button"
+					disabled={!savedVariables || saving}
+					on:click={() => openVariableModal()}
+				>
 					{$i18n.t('Add')}
 				</button>
 			</div>
@@ -361,7 +390,12 @@
 						<div class="min-w-0 flex-1 truncate text-xs text-base-500 dark:text-base-500">
 							{row.value || $i18n.t('Empty')}
 						</div>
-						<button class={actionButtonClass} type="button" on:click={() => openVariableModal(idx)}>
+						<button
+							class="{actionButtonClass} disabled:opacity-50"
+							type="button"
+							disabled={saving}
+							on:click={() => openVariableModal(idx)}
+						>
 							{$i18n.t('Edit')}
 						</button>
 					</div>
@@ -390,7 +424,7 @@
 		<Mfa />
 
 		{#if $config?.features.enable_personal_billing}
-			<PersonalBilling />
+			<PersonalBilling bind:this={personalBilling} {saving} />
 		{/if}
 
 		{#if canUseApiKeys({ user: $user, config: $config })}
@@ -599,6 +633,7 @@
 		<button
 			class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
 			type="submit"
+			disabled={saving}
 		>
 			{$i18n.t('Save')}
 		</button>
