@@ -335,7 +335,17 @@ def apply_model_params_to_body_openai(params: dict, form_data: dict) -> dict:
     return append_tools_to_payload(form_data, provider_native_tools)
 
 
+def _normalize_ollama_param_names(params: dict) -> dict:
+    if 'max_tokens' in params:
+        max_tokens = params.pop('max_tokens')
+        if max_tokens is not None or 'num_predict' not in params:
+            params['num_predict'] = max_tokens
+    return params
+
+
 def apply_model_params_to_body_ollama(params: dict, form_data: dict) -> dict:
+    # Chat middleware adds configured tools to the request's top-level tools.
+    params, _ = pop_tools_from_params(params)
     params = remove_open_webui_params(params)
 
     custom_params = params.pop('custom_params', {})
@@ -353,16 +363,7 @@ def apply_model_params_to_body_ollama(params: dict, form_data: dict) -> dict:
         # If there are custom parameters, we need to apply them first
         params = deep_update(params, custom_params)
 
-    # Convert OpenAI parameter names to Ollama parameter names if needed.
-    name_differences = {
-        'max_tokens': 'num_predict',
-    }
-
-    for key, value in name_differences.items():
-        if (param := params.get(key, None)) is not None:
-            # Move this parameter to the payload root so it is not also sent as a generation option.
-            params[value] = params[key]
-            del params[key]
+    params = _normalize_ollama_param_names(params)
 
     # See https://github.com/ollama/ollama/blob/main/docs/api.md#request-8
     mappings = {
@@ -405,14 +406,37 @@ def apply_model_params_to_body_ollama(params: dict, form_data: dict) -> dict:
     }
 
     for key, value in ollama_root_params.items():
-        if (param := params.get(key, None)) is not None:
-            # Copy the parameter to new name then delete it, to prevent Ollama warning of invalid option provided
+        if (param := params.pop(key, None)) is not None and key not in form_data:
             form_data[key] = value(param)
-            del params[key]
 
     # Map the remaining generation parameters into options; root-level parameters were handled above.
     form_data['options'] = apply_model_params_to_body(params, (form_data.get('options', {}) or {}), mappings)
     return form_data
+
+
+def merge_chat_model_params(default_params: dict, model_params: dict, request_params: dict, model: dict) -> dict:
+    """Resolve parameter precedence for a secondary chat reply before middleware runs."""
+    is_ollama = model.get('owned_by') == 'ollama'
+    layers = []
+    for layer in (default_params, model_params, request_params):
+        layer = remove_open_webui_params(deepcopy(layer))
+        custom_params = layer.pop('custom_params', {}) or {}
+        if 'tools' in custom_params:
+            layer.pop('tools', None)
+        layer = deep_update(layer, {key: _parse_json_param_value(value) for key, value in custom_params.items()})
+        layers.append(_normalize_ollama_param_names(layer) if is_ollama else layer)
+
+    global_defaults, model_defaults, overrides = layers
+    defaults = {key: value for key, value in {**global_defaults, **model_defaults}.items() if key not in overrides}
+    if is_ollama:
+        defaults, tools = pop_tools_from_params(defaults)
+        normalized = apply_model_params_to_body_ollama(defaults, {})
+        normalized = {**normalized.pop('options'), **normalized}
+        if tools is not None:
+            normalized['tools'] = tools
+    else:
+        normalized = apply_model_params_to_body_openai(defaults, {})
+    return {**normalized, **overrides}
 
 
 def convert_chat_completions_messages_to_ollama(messages: list[dict]) -> list[dict]:

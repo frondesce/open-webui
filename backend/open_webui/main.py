@@ -273,7 +273,7 @@ from open_webui.utils.models import (
     get_filtered_models,
 )
 from open_webui.routers.openai import get_tether_models, get_user_model
-from open_webui.utils.payload import apply_model_controls
+from open_webui.utils.payload import apply_model_controls, merge_chat_model_params
 from open_webui.utils.personal_billing import get_personal_billing_models
 from open_webui.utils.oauth import (
     OAuthClientInformationFull,
@@ -1730,14 +1730,19 @@ async def chat_completion(
                 target = (
                     model_info if form_data['model'] == model_id else await Models.get_model_by_id(form_data['model'])
                 )
-                controls = target.params.model_dump().get('model_controls', {}) if target else {}
+                target_params = target.params.model_dump() if target else {}
+                controls = target_params.get('model_controls', {})
                 if model.get('agent'):
                     controls = model.get('info', {}).get('params', {}).get('model_controls', {})
-                form_data['params'] = apply_model_controls(
-                    copy.deepcopy(form_data.get('params') or {}),
+                secondary = metadata['model_id'] != model_id
+                params = apply_model_controls(
+                    copy.deepcopy(request_params if secondary else (form_data.get('params') or {})),
                     controls,
                     model_controls.get(form_data['model'], {}),
                 )
+                if secondary:
+                    params = merge_chat_model_params(default_model_params, target_params, params, model)
+                form_data['params'] = params
                 ctx = None
                 if is_new_chat:
                     await initialize_machine_directory(
