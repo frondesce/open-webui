@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional
 
-from open_webui.config import DEFAULT_RAG_TEMPLATE
+from open_webui.config import DEFAULT_RETRIEVAL_PROMPT_TEMPLATE
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_last_user_message, get_messages_content
 
@@ -14,18 +14,20 @@ log = logging.getLogger(__name__)
 
 # Let the right tool be given for the work at hand,
 # not the one that flatters, but the one that serves.
-def select_task_model(
-    default_model_id: str, task_model: str | None, task_model_external: str | None, models, managed_models
+def select_system_model(
+    default_model_id: str, system_model: str | None, system_model_external: str | None, models, managed_models
 ):
     """Return the model ID and the pool to use for its parameters and completion."""
     if default_model_id.startswith('agent:'):
         # Agent sessions cannot serve ordinary completion requests for background tasks.
-        for model_id in (task_model_external, task_model):
+        for model_id in (system_model_external, system_model):
             if model_id and not model_id.startswith('agent:') and model_id in managed_models:
                 return model_id, managed_models
     else:
         model_id = (
-            task_model if models.get(default_model_id, {}).get('connection_type') == 'local' else task_model_external
+            system_model
+            if models.get(default_model_id, {}).get('connection_type') == 'local'
+            else system_model_external
         )
         if model_id and model_id in managed_models:
             return model_id, managed_models
@@ -272,7 +274,7 @@ def replace_messages_variable(
 # but illuminate it, so that the answer serves the one who asked.
 async def rag_template(template: str, context: str, query: str):
     if template.strip() == '':
-        template = DEFAULT_RAG_TEMPLATE
+        template = DEFAULT_RETRIEVAL_PROMPT_TEMPLATE
 
     template = await prompt_template(template)
 

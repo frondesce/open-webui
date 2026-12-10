@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from open_webui.retrieval import utils as retrieval
 from open_webui.models.users import UserSettings
-from open_webui.routers import images, openai, tasks, users, videos
+from open_webui.routers import images, openai, system_model, users, videos
 from open_webui.utils import chat, context_compaction, personal_billing
 
 GATEWAY = 'https://gateway.example/v1'
@@ -133,7 +133,10 @@ def test_summary_replays_personal_prompt_only_when_using_current_model(monkeypat
         context_compaction.Config,
         'get_many',
         AsyncMock(
-            return_value={'chat.context_compaction.model': configured_model, 'task.model.params': {'temperature': 0.1}}
+            return_value={
+                'chat.context_compaction.model': configured_model,
+                'system_model.params': {'temperature': 0.1},
+            }
         ),
     )
     monkeypatch.setattr(context_compaction, 'prompt_template', AsyncMock(side_effect=lambda value, _: value))
@@ -174,7 +177,8 @@ def test_summary_replays_personal_prompt_only_when_using_current_model(monkeypat
     assert payload['temperature'] == 0.1
 
 
-def test_title_routes_current_and_configured_same_id_models_independently(monkeypatch):
+@pytest.mark.parametrize('config_key', ['system_model.external', 'system_model.title.model'])
+def test_title_routes_current_and_configured_same_id_models_independently(monkeypatch, config_key):
     async def check():
         model = {
             'id': 'same',
@@ -204,12 +208,12 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
                 return_value=(True, [GATEWAY], ['shared'], {'0': {'headers': {'authorization': 'Bearer shared'}}})
             ),
         )
-        monkeypatch.setattr(tasks.Config, 'get', AsyncMock(return_value=True))
+        monkeypatch.setattr(system_model.Config, 'get', AsyncMock(return_value=True))
         task_config = AsyncMock(return_value={})
-        monkeypatch.setattr(tasks.Config, 'get_many', task_config)
-        monkeypatch.setattr(tasks, 'title_generation_template', AsyncMock(return_value='make a title'))
+        monkeypatch.setattr(system_model.Config, 'get_many', task_config)
+        monkeypatch.setattr(system_model, 'title_generation_template', AsyncMock(return_value='make a title'))
         monkeypatch.setattr(
-            tasks, 'process_pipeline_inlet_filter', AsyncMock(side_effect=lambda _, payload, *_a: payload)
+            system_model, 'process_pipeline_inlet_filter', AsyncMock(side_effect=lambda _, payload, *_a: payload)
         )
         monkeypatch.setattr(chat, 'check_model_access', AsyncMock())
 
@@ -221,11 +225,15 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
         assert 'max_tokens' not in openai.JSONCodec.loads(sent['data'])
         assert sent['headers']['Authorization'] == 'Bearer personal'
 
-        assert await tasks.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {'choices': []}
+        assert await system_model.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {
+            'choices': []
+        }
         assert openai.JSONCodec.loads(upstream.call_args.kwargs['data'])['max_tokens'] == 1000
 
-        task_config.return_value = {'task.model.external': 'same'}
-        assert await tasks.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {'choices': []}
+        task_config.return_value = {config_key: 'same'}
+        assert await system_model.generate_title(request, {'model': 'same', 'messages': [message]}, user) == {
+            'choices': []
+        }
         sent = upstream.call_args.kwargs
         payload = openai.JSONCodec.loads(sent['data'])
         assert payload['model'] == 'same'
@@ -239,7 +247,7 @@ def test_title_routes_current_and_configured_same_id_models_independently(monkey
         upstream.return_value.status = 401
         upstream.return_value.json.return_value = {'error': {'message': 'Expired key'}}
         monkeypatch.setattr(openai, 'publish_model_provider_request_failed', AsyncMock())
-        result = await tasks.generate_title(request, {'model': 'same', 'messages': [message]}, user)
+        result = await system_model.generate_title(request, {'model': 'same', 'messages': [message]}, user)
         assert result.status_code == 401
         assert openai.JSONCodec.loads(result.body) == {'error': {'message': 'Expired key'}}
         assert upstream.call_args.kwargs['headers']['Authorization'] == 'Bearer personal'
@@ -288,9 +296,7 @@ def test_image_video_and_rag_requests_use_personal_key(monkeypatch):
         session.post.return_value.__aenter__.return_value = SimpleNamespace(
             raise_for_status=MagicMock(), json=AsyncMock(return_value={'data': [{'embedding': [1.0]}]})
         )
-        session_manager = MagicMock()
-        session_manager.__aenter__.return_value = session
-        monkeypatch.setattr(retrieval.aiohttp, 'ClientSession', MagicMock(return_value=session_manager))
+        monkeypatch.setattr(retrieval, 'get_session', AsyncMock(return_value=session))
         assert await retrieval.generate_embeddings(
             'openai', 'embed-model', 'query', url=GATEWAY, key='shared-embeddings', user=user
         ) == [1.0]
