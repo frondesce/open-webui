@@ -8,6 +8,7 @@
 	import { getModels } from '$lib/apis';
 	import { getErrorMessage } from '$lib/apis/openai';
 	import { getPersonalBilling, updatePersonalBilling } from '$lib/apis/users';
+	import { getAccessToken } from '$lib/stores/session';
 	import { models } from '$lib/stores';
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
 	import Textarea from '$lib/components/common/Textarea.svelte';
@@ -34,7 +35,7 @@
 
 	onMount(async () => {
 		try {
-			load(await getPersonalBilling(localStorage.token));
+			load(await getPersonalBilling(getAccessToken()));
 			loaded = true;
 		} catch (error) {
 			toast.error(getErrorMessage(error));

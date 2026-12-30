@@ -13,6 +13,7 @@ from open_webui.utils.misc import (
     add_or_update_system_message,
     convert_logit_bias_input_to_json,
     deep_update,
+    merge_model_params,
     replace_system_message_content,
 )
 from open_webui.utils.task import prompt_template, prompt_variables_template
@@ -49,6 +50,27 @@ def apply_model_controls(params: dict, controls: dict, model_options: dict) -> d
             custom_params[param] = deepcopy(value)
         params['custom_params'] = custom_params
     return params
+
+
+def apply_chat_model_params(
+    form_data: dict, preset: dict, controls: dict, model_options: dict, *, provider_params: dict | None = None
+) -> dict:
+    """Prepare the provider request and return the settings used to process its reply."""
+    params = deepcopy(merge_model_params(preset, form_data['params']))
+    params.pop('model_controls', None)
+    form_data['params'] = (
+        provider_params if provider_params is not None else apply_model_controls(params, controls, model_options)
+    )
+    if preset.get('stream_response') is not None:
+        form_data['stream'] = preset['stream_response']
+
+    settings = {
+        'function_calling': params.get('function_calling') or preset.get('function_calling') or 'native',
+        'stream_delta_chunk_size': preset.get('stream_delta_chunk_size') or params.get('stream_delta_chunk_size'),
+    }
+    for key in ('reasoning_tags', 'compact_token_threshold'):
+        settings[key] = preset[key] if preset.get(key) is not None else params.get(key)
+    return settings
 
 
 async def resolve_system_prompt(
@@ -546,6 +568,12 @@ def convert_chat_completions_messages_to_ollama(messages: list[dict]) -> list[di
                         if img_url.startswith('data:'):
                             img_url = img_url.split(',')[-1]
                         images.append(img_url)
+
+                # Ollama takes audio in the images field and tells the two apart by their bytes
+                elif item.get('type') == 'input_audio':
+                    audio_data = item.get('input_audio', {}).get('data', '')
+                    if audio_data:
+                        images.append(audio_data)
 
             # Add content text (if any)
             if content_text:
